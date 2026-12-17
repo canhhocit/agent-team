@@ -157,7 +157,7 @@ async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
             "project_code": proj.code,
             "task_id": str(task.id),
             "workflow_run_id": str(wf.id),
-            "autonomy_mode": "A",
+            "autonomy_mode": "B",
             "goal": "Build JWT login",
             "loop_count": 0,
             "max_loops": 3,
@@ -234,7 +234,7 @@ async def test_small_task_runs_only_3_agents(db_env):
             "project_code": proj.code,
             "task_id": str(task.id),
             "workflow_run_id": str(wf.id),
-            "autonomy_mode": "B",
+            "autonomy_mode": "A",
             "complexity": "SMALL",
             "goal": "Simple landing page HTML",
             "loop_count": 0,
@@ -247,4 +247,74 @@ async def test_small_task_runs_only_3_agents(db_env):
 
     assert llm_calls == 3
     assert final_state["quality_passed"] is True
+    assert "__interrupt__" not in final_state
     assert (tmp_path / "workspace" / "fe-small" / "source" / "index.html").exists()
+
+
+async def test_mode_c_requests_approval_at_each_workflow_boundary(db_env):
+    factory, tmp_path = db_env
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        body = json.loads(request.content.decode("utf-8"))
+        prompt = body["messages"][0]["content"].lower()
+        if "qa lead" in prompt:
+            content = "PASS: clean HTML"
+        elif "frontend" in prompt:
+            content = "```html\n<!DOCTYPE html><html><body><h1>Demo</h1></body></html>\n```"
+        else:
+            content = "Short implementation specification"
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_cost": 0.001},
+            },
+        )
+
+    async with factory() as db:
+        await ensure_default_agents(db)
+        project = Project(
+            code="mode-c",
+            name="Mode C",
+            workspace_path=str(tmp_path / "workspace" / "mode-c"),
+        )
+        db.add(project)
+        await db.flush()
+        task = Task(project_id=project.id, title="Small page", description="Create a small HTML page")
+        db.add(task)
+        await db.flush()
+        workflow = WorkflowRun(task_id=task.id, thread_id="thread-mode-c")
+        db.add(workflow)
+        await db.commit()
+        initial_state = {
+            "project_id": str(project.id),
+            "project_code": project.code,
+            "task_id": str(task.id),
+            "workflow_run_id": str(workflow.id),
+            "autonomy_mode": "C",
+            "complexity": "SMALL",
+            "goal": "Create a small HTML page",
+            "loop_count": 0,
+            "max_loops": 3,
+        }
+
+    runtime = AgentRuntime(gateway=LLMGatewayClient(transport=httpx.MockTransport(llm_handler)))
+    graph = build_sdlc_graph(runtime, factory)
+    config = {"configurable": {"thread_id": "thread-mode-c"}}
+
+    ba_pause = await graph.ainvoke(initial_state, config=config)
+    assert ba_pause["__interrupt__"][0].value["action_type"] == "BA_SRS_APPROVAL"
+
+    dev_pause = await graph.ainvoke(Command(resume="APPROVED"), config=config)
+    assert dev_pause["__interrupt__"][0].value["action_type"] == "DEV_CHANGE_APPROVAL"
+
+    qa_pause = await graph.ainvoke(Command(resume="APPROVED"), config=config)
+    assert qa_pause["__interrupt__"][0].value["action_type"] == "QA_RESULT_APPROVAL"
+
+    final_state = await graph.ainvoke(Command(resume="APPROVED"), config=config)
+    assert final_state["quality_passed"] is True
+    assert final_state["escalated"] is False
+    assert "COMPLETED" in final_state["final_report"]

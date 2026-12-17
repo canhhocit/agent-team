@@ -16,6 +16,7 @@ class SDLCState(TypedDict, total=False):
     srs_path: str
 
     # Approval Gate
+    approval_action: str
     approval_decision: str
 
     # DEV Phase

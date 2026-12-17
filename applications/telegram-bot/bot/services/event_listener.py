@@ -1,4 +1,5 @@
 import asyncio
+from html import escape
 import json
 from pathlib import Path
 import redis.asyncio as aioredis
@@ -45,20 +46,28 @@ async def _dispatch_event(bot: Bot, data: dict) -> None:
 
     if ev_type == "APPROVAL_REQUIRED":
         approval_id = data["approval_id"]
-        srs_preview = (data.get("srs_summary") or "")[:600]
+        action_type = str(data.get("action_type") or "APPROVAL").replace("_", " ")
+        payload = data.get("payload") or {}
+        preview = (
+            payload.get("srs_summary")
+            or payload.get("dev_summary")
+            or payload.get("test_report")
+            or json.dumps(payload, ensure_ascii=False)
+        )
+        preview = escape(str(preview)[:600])
         await bot.send_message(
             chat_id=user_id,
             text=(
-                f"<b>BA Team đã hoàn thành phân tích SRS</b>\n"
+                f"<b>Yêu cầu phê duyệt: {escape(action_type)}</b>\n"
                 f"Project: <code>{data.get('project_code')}</code>\n"
                 f"Task: <code>{data.get('task_id', '')[:8]}</code>\n\n"
-                f"<pre>{srs_preview}</pre>\n\n"
-                "Bấm <b>Approve</b> để DEV &amp; TEST Team bắt đầu triển khai:"
+                f"<pre>{preview}</pre>\n\n"
+                "Bấm <b>Approve</b> để tiếp tục workflow:"
             ),
             parse_mode="HTML",
             reply_markup=build_approval_keyboard(approval_id),
         )
-        srs_path = data.get("srs_path")
+        srs_path = payload.get("srs_path")
         if srs_path and Path(srs_path).exists():
             await bot.send_document(chat_id=user_id, document=FSInputFile(srs_path))
 

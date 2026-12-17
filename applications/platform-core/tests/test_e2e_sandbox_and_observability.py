@@ -132,7 +132,7 @@ async def test_full_e2e_library_management_and_observability(tmp_path: Path):
                     "project_code": "lib-e2e",
                     "task_id": task_id,
                     "workflow_run_id": wf_id,
-                    "autonomy_mode": "A",
+                    "autonomy_mode": "B",
                     "complexity": "LARGE",
                     "goal": "Spring Boot + React with JWT, ADMIN/USER RBAC",
                     "loop_count": 0,

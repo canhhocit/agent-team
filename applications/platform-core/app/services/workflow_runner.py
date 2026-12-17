@@ -178,20 +178,32 @@ class WorkflowRunner:
                 return
 
             if "__interrupt__" in result:
+                interrupts = result["__interrupt__"]
+                if not interrupts:
+                    raise RuntimeError("Workflow interrupted without an approval payload")
+                approval_payload = getattr(interrupts[0], "value", None)
+                if not isinstance(approval_payload, dict):
+                    raise RuntimeError("Workflow interrupt payload must be an object")
+                action_type = approval_payload.get("action_type")
+                if not isinstance(action_type, str) or not action_type:
+                    raise RuntimeError("Workflow interrupt payload is missing action_type")
+
                 approval = ApprovalRequest(
                     project_id=project_id,
                     task_id=task_id,
                     workflow_run_id=wf_id,
-                    action_type="BA_SRS_APPROVAL",
-                    payload={"srs_path": result.get("srs_path", "")},
+                    action_type=action_type,
+                    payload=approval_payload,
                     status=ApprovalStatus.AP_PENDING.value,
-                    requested_by_agent="ba_lead",
+                    requested_by_agent=str(
+                        approval_payload.get("requested_by_agent", "orchestrator")
+                    ),
                     expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
                 )
                 db.add(approval)
                 task.status = TaskStatus.WAITING_APPROVAL.value
                 wf.status = WorkflowStatus.WF_WAITING_APPROVAL.value
-                wf.current_node = "ba_approval_gate"
+                wf.current_node = action_type
                 await db.commit()
                 await db.refresh(approval)
 
@@ -202,8 +214,8 @@ class WorkflowRunner:
                         "approval_id": str(approval.id),
                         "project_code": project_code,
                         "task_id": str(task_id),
-                        "srs_summary": result.get("srs_summary", "")[:900],
-                        "srs_path": result.get("srs_path", ""),
+                        "action_type": action_type,
+                        "payload": approval_payload,
                     }
                 )
                 return

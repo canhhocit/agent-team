@@ -246,19 +246,26 @@ async function loadApprovals() {
   }
   box.innerHTML = state.approvals
     .map(
-      (ap) => `
+      (ap) => {
+        const preview =
+          ap.payload?.srs_summary ||
+          ap.payload?.dev_summary ||
+          ap.payload?.test_report ||
+          JSON.stringify(ap.payload, null, 2);
+        return `
     <div class="approval-card">
       <div class="exec-head">
         <strong>${escapeHtml(ap.project_code || "Project")} — ${escapeHtml(ap.task_title || ap.action_type)}</strong>
-        <span class="status-badge st-AP_PENDING">${ap.action_type}</span>
+        <span class="status-badge st-AP_PENDING">${escapeHtml(ap.action_type)}</span>
       </div>
       <div class="mono-label">Yêu cầu bởi: ${escapeHtml(ap.requested_by_agent)}</div>
-      <div class="approval-preview">${escapeHtml(ap.payload?.srs_summary || JSON.stringify(ap.payload, null, 2))}</div>
+      <div class="approval-preview">${escapeHtml(preview)}</div>
       <div class="approval-actions">
         <button class="btn btn-danger btn-sm" data-decide="REJECTED" data-id="${ap.id}">Từ chối</button>
         <button class="btn btn-emerald btn-sm" data-decide="APPROVED" data-id="${ap.id}">Phê duyệt</button>
       </div>
     </div>`
+      }
     )
     .join("");
 

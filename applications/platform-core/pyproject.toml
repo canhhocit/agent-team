@@ -2,7 +2,7 @@
 name = "ai-team-platform-core"
 version = "0.1.0"
 description = "Central Orchestrator & Platform API for AI-Team"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115.0",
   "uvicorn[standard]>=0.32.0",
@@ -28,6 +28,13 @@ dev = [
   "httpx>=0.28.0",
   "aiosqlite>=0.20.0",
 ]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
