@@ -23,6 +23,7 @@ class SDLCState(TypedDict, total=False):
     git_branch: str
     arch_summary: str
     dev_changes: str
+    dev_error: dict[str, str | None]
     review_notes: str
 
     # TEST Phase

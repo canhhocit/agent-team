@@ -22,7 +22,8 @@ from app.services.agent_runtime import AgentRuntime, PermissionDeniedError, chec
 from app.services.execution_broker import TestExecutionResult, TestStatus  # noqa: E402
 from app.services.git_manager import GitPolicyError, GitWorkspaceManager  # noqa: E402
 from app.services.llm_gateway import BudgetExceededError, LLMGatewayClient  # noqa: E402
-from app.workflow.graph import build_sdlc_graph  # noqa: E402
+from app.services.patch_service import PatchApplyError, PatchService  # noqa: E402
+from app.workflow.graph import _qa_error_hash, build_sdlc_graph  # noqa: E402
 from app.workflow.teams import _extract_file_blocks, run_dev_team, run_test_team  # noqa: E402
 
 
@@ -40,6 +41,7 @@ async def db_env(tmp_path: Path):
     get_settings.cache_clear()
     settings = get_settings()
     settings.workspace_root = tmp_path / "workspace"
+    settings.litellm_url = "http://mock-litellm"
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'wf.db'}")
     async with engine.begin() as conn:
@@ -334,15 +336,58 @@ async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
     assert (tmp_path / "workspace" / "lib" / "source" / "index.html").exists()
 
 
-async def test_sdlc_workflow_stops_on_repeated_qa_failure(db_env):
+def test_qa_error_hash_ignores_runtime_timestamp_and_memory_address():
+    first = (
+        "Failed tests: tests/test_api.py::test_rejects_invalid_input\n"
+        "Failure details:\nAssertionError: expected 400\n"
+        "2026-12-17T14:41:07.255+07:00 at 0x7ffabc\n1 failed in 0.41s"
+    )
+    second = (
+        "Failed tests: tests/test_api.py::test_rejects_invalid_input\n"
+        "Failure details:\nAssertionError: expected 400\n"
+        "2026-12-17T14:41:18.901+07:00 at 0x12\n1 failed in 0.58s"
+    )
+
+    assert _qa_error_hash(first) == _qa_error_hash(second)
+
+
+@pytest.mark.parametrize(
+    (
+        "max_retries",
+        "expected_attempt_count",
+        "stop_reason",
+        "force_patch_error",
+        "expected_dev_calls",
+    ),
+    [
+        (3, 2, "same failure", False, 2),
+        (0, 1, "maximum", False, 1),
+        (3, 0, "PATCH_CORRECTION_FAILED", True, 1),
+    ],
+)
+async def test_sdlc_workflow_stops_on_qa_limit_or_repeated_failure(
+    db_env,
+    max_retries,
+    expected_attempt_count,
+    stop_reason,
+    force_patch_error,
+    expected_dev_calls,
+    monkeypatch,
+):
     factory, tmp_path = db_env
     backend_prompts: list[str] = []
+    correction_agents: list[str] = []
 
     def llm_handler(request: httpx.Request) -> httpx.Response:
         import json
 
         body = json.loads(request.content.decode("utf-8"))
         system_prompt = body["messages"][0]["content"].lower()
+        user_prompt = body["messages"][-1]["content"].lower()
+        if "previous workspace changes were rejected" in user_prompt:
+            correction_agents.append(
+                "dev_frontend" if "frontend" in system_prompt else "dev_backend"
+            )
         if "backend" in system_prompt:
             backend_prompts.append(body["messages"][-1]["content"])
             content = "```file path=app/main.py\nfrom fastapi import FastAPI\napp = FastAPI()\n```"
@@ -384,7 +429,7 @@ async def test_sdlc_workflow_stops_on_repeated_qa_failure(db_env):
             "complexity": "MEDIUM",
             "goal": "Build a small FastAPI API",
             "retry_count": 0,
-            "max_retries": 3,
+            "max_retries": max_retries,
             "last_error_hash": "",
             "qa_feedback": "",
         }
@@ -393,29 +438,51 @@ async def test_sdlc_workflow_stops_on_repeated_qa_failure(db_env):
         TestStatus.FAIL,
         "pytest reported a failure.",
         "FAILED tests/test_api.py::test_rejects_invalid_input - AssertionError\n"
-        "Traceback (most recent call last):\nAssertionError: expected 400",
+        "Traceback (most recent call last):\nAssertionError: expected 400\n"
+        "1 failed in 0.41s",
+        1,
+    )
+    repeated_failure_with_different_runtime = TestExecutionResult(
+        TestStatus.FAIL,
+        "pytest reported a failure.",
+        "FAILED tests/test_api.py::test_rejects_invalid_input - AssertionError\n"
+        "Traceback (most recent call last):\nAssertionError: expected 400\n"
+        "1 failed in 0.58s",
         1,
     )
     backend = FakeTestBackend(
         repeated_failure,
-        repeated_failure,
+        repeated_failure_with_different_runtime,
         TestExecutionResult(TestStatus.PASS, "Python test suite passed.", "1 passed", 0),
     )
     runtime = AgentRuntime(gateway=LLMGatewayClient(transport=httpx.MockTransport(llm_handler)))
     graph = build_sdlc_graph(runtime, factory, test_backend=backend)
+    if force_patch_error:
+        def reject_patch(self, source_dir, patches, files):
+            raise PatchApplyError("Python syntax error in index.html at line 1.")
+
+        monkeypatch.setattr(PatchService, "apply_changes", reject_patch)
 
     final_state = await graph.ainvoke(
         initial_state,
         config={"configurable": {"thread_id": "thread-repeat-qa"}},
     )
 
-    assert final_state["test_status"] == TestStatus.FAIL.value
-    assert final_state["retry_count"] == 1
-    assert len(final_state["test_attempts"]) == 2
-    assert "same failure" in final_state["retry_stop_reason"]
-    assert len(backend.results) == 1
-    assert len(backend_prompts) == 2
-    assert "test_rejects_invalid_input" in backend_prompts[1]
+    assert len(backend_prompts) == expected_dev_calls
+    if force_patch_error:
+        assert final_state["dev_error"]["code"] == stop_reason
+        assert final_state["escalated"] is True
+        assert len(final_state.get("test_attempts", [])) == 0
+        assert correction_agents == ["dev_frontend"]
+        assert len(backend.results) == 3
+    else:
+        assert final_state["test_status"] == TestStatus.FAIL.value
+        assert final_state["retry_count"] == expected_attempt_count - 1
+        assert len(final_state["test_attempts"]) == expected_attempt_count
+        assert stop_reason in final_state["retry_stop_reason"]
+        assert len(backend.results) == 3 - expected_attempt_count
+        if expected_attempt_count > 1:
+            assert "test_rejects_invalid_input" in backend_prompts[1]
 
 
 async def test_small_task_runs_only_3_agents(db_env):

@@ -71,6 +71,40 @@ def test_cleanup_removes_expired_files_then_oldest_until_under_size_cap(tmp_path
     assert result.remaining_bytes == 500_000
 
 
+def test_cleanup_includes_backups_in_size_limit_and_removes_empty_subdirectories(tmp_path: Path):
+    now = datetime.now(timezone.utc)
+    logs = tmp_path / "logs"
+    artifacts = tmp_path / "artifacts"
+    backups = tmp_path / "backups" / "nested"
+    logs.mkdir()
+    artifacts.mkdir()
+    backups.mkdir(parents=True)
+
+    log_file = logs / "current.log"
+    artifact_file = artifacts / "current.bin"
+    backup_file = backups / "old.bin"
+    log_file.write_bytes(b"x" * 400_000)
+    artifact_file.write_bytes(b"x" * 400_000)
+    backup_file.write_bytes(b"x" * 400_000)
+    os.utime(backup_file, (now.timestamp() - 2 * 86400,) * 2)
+    empty_artifact_dir = artifacts / "empty" / "nested"
+    empty_artifact_dir.mkdir(parents=True)
+
+    result = CleanupService(
+        root=tmp_path,
+        max_age_days=7,
+        max_size_mb=1,
+        interval_hours=24,
+    ).cleanup_once(now)
+
+    assert not backup_file.exists()
+    assert not backups.exists()
+    assert not empty_artifact_dir.exists()
+    assert result.deleted_files == 1
+    assert result.freed_bytes == 400_000
+    assert result.remaining_bytes == 800_000
+
+
 @pytest.mark.asyncio
 async def test_terminal_lite_workflow_checkpoint_can_be_discarded():
     class TrackingMemorySaver(MemorySaver):

@@ -193,6 +193,49 @@ async def test_task_diff_endpoint_returns_files_from_local_task_branch(test_clie
     assert "+    return 2" in diff["files"][0]["diff"]
 
 
+async def test_task_diff_endpoint_handles_task_root_commit(test_client: AsyncClient):
+    headers = {"X-Internal-Token": "test-internal-token"}
+    project_response = await test_client.post(
+        "/api/v1/projects",
+        headers=headers,
+        json={"code": "rootdiff-api", "name": "Root Diff API", "autonomy_mode": "C"},
+    )
+    assert project_response.status_code == 201
+    task_response = await test_client.post(
+        "/api/v1/tasks",
+        headers=headers,
+        json={
+            "project_code": "rootdiff-api",
+            "title": "Create initial API",
+            "description": "Create a new source file",
+            "actor_id": "1",
+        },
+    )
+    assert task_response.status_code == 202
+    task_id = task_response.json()["id"]
+    task_short_id = task_id.replace("-", "")[:8]
+    source = get_settings().workspace_root / "rootdiff-api" / "source"
+    source.mkdir(parents=True, exist_ok=True)
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=source, check=True, capture_output=True)
+
+    git("init", "-b", f"feat/task-{task_short_id}")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "API test")
+    (source / "app.py").write_text("def value():\n    return 1\n", encoding="utf-8")
+    git("add", "app.py")
+    git("commit", "-m", f"feat: update project for task {task_short_id}")
+
+    diff_response = await test_client.get(f"/api/v1/tasks/{task_id}/diff", headers=headers)
+
+    assert diff_response.status_code == 200
+    diff = diff_response.json()
+    assert diff["base_commit"] == "4b825dc642cb"
+    assert [file["path"] for file in diff["files"]] == ["app.py"]
+    assert "+    return 1" in diff["files"][0]["diff"]
+
+
 def test_fernet_encryption_roundtrip():
     secret = "sk-test-secret-key-123"
     encrypted = encrypt_secret(secret)

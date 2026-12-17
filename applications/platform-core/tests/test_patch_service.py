@@ -103,3 +103,30 @@ def test_patch_service_blocks_path_traversal(tmp_path):
         )
 
     assert not outside.exists()
+
+
+def test_patch_service_rolls_back_after_workspace_writer_raises_oserror(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    existing = source / "app.py"
+    original = "def value():\n    return 1\n"
+    existing.write_text(original, encoding="utf-8")
+    new_file = source / "nested" / "new.py"
+
+    def write_then_fail(root, files):
+        existing.write_text(files["app.py"], encoding="utf-8")
+        new_file.parent.mkdir(parents=True)
+        new_file.write_text(files["nested/new.py"], encoding="utf-8")
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr("app.services.patch_service.write_workspace_files", write_then_fail)
+
+    with pytest.raises(PatchApplyError, match="Could not write workspace changes"):
+        PatchService().apply_changes(
+            source,
+            [SearchReplacePatch("app.py", "return 1", "return 2")],
+            {"nested/new.py": "VALUE = 1\n"},
+        )
+
+    assert existing.read_text(encoding="utf-8") == original
+    assert not new_file.exists()

@@ -1,9 +1,10 @@
 import subprocess
-from pathlib import Path
 import uuid
+from pathlib import Path
 
 MAX_DIFF_BYTES = 512 * 1024
 MAX_DIFF_FILES = 60
+EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 class GitDiffError(RuntimeError):
@@ -69,7 +70,16 @@ def task_git_diff(source_dir: Path, task_id: uuid.UUID | str) -> dict:
             "message": "No committed source changes were found for this task.",
         }
 
-    base_commit = _git(source, ["rev-parse", f"{task_commits[0]}^"]).decode().strip()
+    try:
+        base_commit = _git(source, ["rev-parse", f"{task_commits[0]}^"]).decode().strip()
+    except GitDiffError:
+        commit_line = _git(
+            source,
+            ["rev-list", "--parents", "-n", "1", task_commits[0]],
+        ).decode("ascii", errors="ignore").split()
+        if len(commit_line) != 1:
+            raise
+        base_commit = EMPTY_TREE_SHA
     raw_paths = _git(
         source,
         ["diff", "--no-renames", "--name-only", "-z", base_commit, branch],

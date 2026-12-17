@@ -2,6 +2,7 @@ import asyncio
 import re
 import uuid
 from pathlib import Path
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import PermissionTier
@@ -17,6 +18,49 @@ from app.services.patch_service import (
 from app.services.repo_context import build_repo_context
 from app.services.workspace import ensure_project_workspace
 from app.workflow.state import SDLCState
+
+
+def _correction_agent_for_patch_error(
+    error: PatchApplyError,
+    backend_files: dict[str, str],
+    backend_patches: list[SearchReplacePatch],
+    frontend_files: dict[str, str],
+    frontend_patches: list[SearchReplacePatch],
+) -> str:
+    owners: dict[str, set[str]] = {}
+    for agent_code, paths in (
+        ("dev_backend", [*backend_files, *(patch.file_path for patch in backend_patches)]),
+        ("dev_frontend", [*frontend_files, *(patch.file_path for patch in frontend_patches)]),
+    ):
+        for path in paths:
+            owners.setdefault(path.replace("\\", "/").casefold(), set()).add(agent_code)
+
+    error_paths = [getattr(error, "file_path", None)]
+    cause = error.__cause__
+    error_paths.append(getattr(cause, "filename", None))
+    error_message = str(error).replace("\\", "/").casefold()
+    matching_agents: set[str] = set()
+    for path in error_paths:
+        if path:
+            normalized = str(path).replace("\\", "/").casefold()
+            for candidate, agents in owners.items():
+                if normalized.endswith(candidate):
+                    matching_agents.update(agents)
+    if not matching_agents:
+        matching_agents = {
+            agent_code
+            for path, agents in owners.items()
+            if path in error_message
+            for agent_code in agents
+        }
+    if len(matching_agents) == 1:
+        return matching_agents.pop()
+
+    has_backend_output = bool(backend_files or backend_patches)
+    has_frontend_output = bool(frontend_files or frontend_patches)
+    if has_backend_output != has_frontend_output:
+        return "dev_backend" if has_backend_output else "dev_frontend"
+    return "dev_backend"
 
 
 def classify_task_complexity(goal: str) -> str:
@@ -302,11 +346,27 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
 
     await require_write_permissions()
     patch_service = PatchService()
+
+    def patch_failure(error: PatchApplyError) -> dict:
+        return {
+            "git_branch": branch,
+            "dev_changes": f"DEV changes were not applied: {error}"[:800],
+            "dev_error": {
+                "code": "PATCH_CORRECTION_FAILED",
+                "message": str(error)[:800],
+                "file_path": getattr(error, "file_path", None),
+            },
+        }
+
     try:
         written_files = patch_service.apply_changes(source_dir, patches, output_files)
     except PatchApplyError as patch_error:
-        correction_agent = (
-            "dev_backend" if backend_files or backend_patches else "dev_frontend"
+        correction_agent = _correction_agent_for_patch_error(
+            patch_error,
+            backend_files,
+            backend_patches,
+            frontend_files,
+            frontend_patches,
         )
         correction = await runtime.run_agent(
             db,
@@ -337,9 +397,15 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
         output_files = collect_output_files()
         patches = collect_patches()
         if not output_files and not patches:
-            raise PatchApplyError("DEV correction returned no valid file blocks or patches.") from patch_error
+            correction_error = PatchApplyError(
+                "DEV correction returned no valid file blocks or patches."
+            )
+            return patch_failure(correction_error)
         await require_write_permissions()
-        written_files = patch_service.apply_changes(source_dir, patches, output_files)
+        try:
+            written_files = patch_service.apply_changes(source_dir, patches, output_files)
+        except PatchApplyError as correction_error:
+            return patch_failure(correction_error)
 
     await runtime.require_permission(
         db,

@@ -81,8 +81,15 @@ function connectSSE() {
         txt.textContent = "POLLING";
         return;
       }
+      if (
+        ["APPROVAL_REQUIRED", "TASK_STATUS", "TASK_COMPLETED", "TASK_FAILED"].includes(data.type)
+      ) {
+        invalidateApprovalDiffs(data.task_id, data.approval_id);
+      }
       if (data.type === "APPROVAL_REQUIRED") {
         toast(`Cần phê duyệt: ${data.project_code || "Task"}`);
+        $("taskEventAnnouncement").textContent =
+          `New approval request for ${data.project_code || "task"} (${data.action_type || "approval"}).`;
       } else if (data.type === "TASK_COMPLETED") {
         toast(`Hoàn thành task (${data.project_code || ""})`);
       } else if (data.type === "TASK_FAILED") {
@@ -265,16 +272,30 @@ function renderExecutions(executions) {
 }
 
 /* ---------------- Approvals ---------------- */
+function approvalDiffCacheKey(approval) {
+  return `${approval.task_id}:${approval.id}`;
+}
+
+function invalidateApprovalDiffs(taskId, approvalId) {
+  if (approvalId) delete state.approvalDiffs[approvalId];
+  if (!taskId) return;
+  const taskPrefix = `${taskId}:`;
+  for (const cacheKey of Object.keys(state.approvalDiffs)) {
+    if (cacheKey.startsWith(taskPrefix)) delete state.approvalDiffs[cacheKey];
+  }
+}
+
 async function loadApprovalDiff(approval) {
   if (!["DEV_CHANGE_APPROVAL", "QA_RESULT_APPROVAL"].includes(approval.action_type)) {
     return null;
   }
-  if (state.approvalDiffs[approval.task_id]) {
-    return state.approvalDiffs[approval.task_id];
+  const cacheKey = approvalDiffCacheKey(approval);
+  if (state.approvalDiffs[cacheKey]) {
+    return state.approvalDiffs[cacheKey];
   }
   try {
     const diff = await api(`/tasks/${encodeURIComponent(approval.task_id)}/diff`);
-    state.approvalDiffs[approval.task_id] = diff;
+    state.approvalDiffs[cacheKey] = diff;
     return diff;
   } catch (error) {
     return { files: [], message: `Không thể tải diff: ${error.message}` };
@@ -384,7 +405,7 @@ async function loadApprovals() {
         method: "POST",
         body: JSON.stringify({ decision: btn.dataset.decide, decided_by_user: 1 }),
       });
-      if (approval) delete state.approvalDiffs[approval.task_id];
+      if (approval) invalidateApprovalDiffs(approval.task_id, approval.id);
       toast(`Đã ${btn.dataset.decide === "APPROVED" ? "phê duyệt" : "từ chối"}`);
       await Promise.all([loadApprovals(), loadTasks()]);
     });

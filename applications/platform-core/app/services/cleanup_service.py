@@ -1,11 +1,12 @@
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import structlog
 
 logger = structlog.get_logger(__name__)
+RETENTION_DIRECTORIES = ("logs", "artifacts", "backups")
 
 
 @dataclass(frozen=True)
@@ -34,14 +35,16 @@ class CleanupService:
         self.interval_seconds = interval_hours * 60 * 60
 
     def cleanup_once(self, now: datetime | None = None) -> CleanupSummary:
-        current_time = (now or datetime.now(timezone.utc)).timestamp()
+        current_time = (now or datetime.now(UTC)).timestamp()
         cutoff = current_time - self.max_age_seconds
         entries: list[tuple[Path, int, float]] = []
 
-        for directory_name in ("logs", "artifacts"):
-            directory = self.root / directory_name
-            if directory.is_symlink() or not directory.is_dir():
-                continue
+        directories = [
+            self.root / name
+            for name in RETENTION_DIRECTORIES
+            if not (self.root / name).is_symlink() and (self.root / name).is_dir()
+        ]
+        for directory in directories:
             for path in directory.rglob("*"):
                 if path.name == ".gitkeep" or path.is_symlink() or not path.is_file():
                     continue
@@ -75,6 +78,22 @@ class CleanupService:
                 total_bytes -= entry[1]
                 deleted_files += 1
                 freed_bytes += entry[1]
+
+        for directory in directories:
+            for path in sorted(directory.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+                if path.is_symlink() or not path.is_dir():
+                    continue
+                try:
+                    next(path.iterdir())
+                except StopIteration:
+                    try:
+                        path.rmdir()
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        logger.warning("cleanup_directory_failed", path=str(path), error=str(exc))
+                except OSError as exc:
+                    logger.warning("cleanup_directory_scan_failed", path=str(path), error=str(exc))
 
         return CleanupSummary(deleted_files, freed_bytes, max(total_bytes, 0))
 

@@ -1,23 +1,36 @@
 import asyncio
 import importlib.util
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 from app.core.config import Settings, get_settings
 from app.services.execution_broker import (
-    ExecutionBroker,
     MAX_TEST_LOG_BYTES,
     PROJECT_CODE_PATTERN,
+    ExecutionBroker,
     TestExecutionResult,
     TestStatus,
 )
 
 MAX_STATIC_CHECK_FILES = 256
+IGNORED_STATIC_CHECK_DIRECTORIES = {
+    ".git",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".tox",
+    ".venv",
+    ".venv-lite",
+    "__pycache__",
+    "build",
+    "dist",
+    "node_modules",
+    "venv",
+}
 
 
 class LocalSubprocessQARunner:
@@ -73,41 +86,75 @@ class LocalSubprocessQARunner:
         environment: dict[str, str],
         deadline: float,
     ) -> list[Path]:
+        source = source.resolve()
+        names: set[str] = set()
         try:
-            result = self._run(
+            diff_result = self._run(
                 ["git", "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "HEAD"],
                 cwd=source,
                 environment=environment,
                 deadline=deadline,
             )
         except FileNotFoundError:
-            result = None
+            diff_result = None
+        if diff_result is not None and diff_result.returncode == 0:
+            names.update(name for name in diff_result.stdout.splitlines() if name.endswith(".py"))
 
-        if result is not None and result.returncode == 0:
-            candidates = [
-                source / name for name in result.stdout.splitlines() if name.endswith(".py")
-            ]
-        else:
-            ignored = {".git", ".venv", ".venv-lite", "__pycache__", "node_modules"}
-            candidates = []
-            for current, directories, filenames in os.walk(source, followlinks=False):
-                current_path = Path(current)
-                directories[:] = [
-                    name
-                    for name in directories
-                    if name not in ignored and not (current_path / name).is_symlink()
-                ]
-                candidates.extend(
-                    current_path / name for name in filenames if name.endswith(".py")
-                )
+        try:
+            status_result = self._run(
+                ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                cwd=source,
+                environment=environment,
+                deadline=deadline,
+            )
+        except FileNotFoundError:
+            status_result = None
+        if status_result is not None and status_result.returncode == 0:
+            entries = iter(status_result.stdout.split("\0"))
+            for entry in entries:
+                if len(entry) < 4:
+                    continue
+                status, name = entry[:2], entry[3:]
+                if "D" not in status and name.endswith(".py"):
+                    names.add(name)
+                if "R" in status or "C" in status:
+                    next(entries, None)
 
+        if len(names) > MAX_STATIC_CHECK_FILES:
+            raise ValueError(
+                f"Static check is limited to {MAX_STATIC_CHECK_FILES} changed Python files."
+            )
         files: list[Path] = []
-        for candidate in candidates:
+        for name in sorted(names):
+            candidate = source / name
             if candidate.is_symlink() or not candidate.is_file():
                 continue
             resolved = candidate.resolve()
             if resolved.is_relative_to(source):
                 files.append(resolved)
+
+        if not files:
+            for current, directories, filenames in os.walk(source, followlinks=False):
+                current_path = Path(current)
+                directories[:] = [
+                    name
+                    for name in directories
+                    if name not in IGNORED_STATIC_CHECK_DIRECTORIES
+                    and not (current_path / name).is_symlink()
+                ]
+                for name in filenames:
+                    if not name.endswith(".py"):
+                        continue
+                    candidate = current_path / name
+                    if candidate.is_symlink():
+                        continue
+                    resolved = candidate.resolve()
+                    if resolved.is_relative_to(source):
+                        files.append(resolved)
+                        if len(files) > MAX_STATIC_CHECK_FILES:
+                            raise ValueError(
+                                f"Static fallback is limited to {MAX_STATIC_CHECK_FILES} Python files."
+                            )
         if len(files) > MAX_STATIC_CHECK_FILES:
             raise ValueError(
                 f"Static fallback is limited to {MAX_STATIC_CHECK_FILES} changed Python files."
@@ -120,7 +167,13 @@ class LocalSubprocessQARunner:
         environment: dict[str, str],
         deadline: float,
     ) -> subprocess.CompletedProcess[str] | None:
-        ruff = shutil.which("ruff", path=environment.get("PATH"))
+        executable_dir = Path(sys.executable).resolve().parent
+        ruff_name = "ruff.exe" if os.name == "nt" else "ruff"
+        venv_ruff = executable_dir / ruff_name
+        ruff = str(venv_ruff) if venv_ruff.is_file() else shutil.which(
+            "ruff",
+            path=environment.get("PATH"),
+        )
         if ruff:
             return self._run(
                 [ruff, "check", "--no-cache", "."],

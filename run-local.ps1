@@ -1,6 +1,7 @@
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $VenvDir = Join-Path $RepoRoot ".venv-lite"
+$VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 $CoreDir = Join-Path $RepoRoot "applications\platform-core"
 $DataDir = Join-Path $RepoRoot "data"
 $EnvFile = Join-Path $RepoRoot ".env"
@@ -34,6 +35,20 @@ if (-not (Test-Path (Join-Path $VenvDir "Scripts\python.exe"))) {
     }
     if ($LASTEXITCODE -ne 0) {
         throw "Lite dependencies could not be installed."
+    }
+}
+
+& $VenvPython -c "import importlib.util, pathlib, sys; scripts = pathlib.Path(sys.executable).parent; sys.exit(0 if importlib.util.find_spec('pytest') and (scripts / 'ruff.exe').is_file() else 1)" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[AI-Team Lite] Installing missing QA tools (pytest, ruff)..." -ForegroundColor Cyan
+    if ($Uv) {
+        & $Uv.Source pip install --no-cache --python $VenvPython -e "${CoreDir}[qa]"
+    }
+    else {
+        & $VenvPython -m pip install --no-cache-dir -e "${CoreDir}[qa]"
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "Lite QA dependencies could not be installed."
     }
 }
 

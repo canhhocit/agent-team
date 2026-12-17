@@ -1,14 +1,18 @@
 import hashlib
 import re
 from typing import Any
+
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.services.agent_runtime import AgentRuntime
-from app.services.execution_broker import ExecutionBroker, TestExecutionBackend, TestStatus
+from app.services.execution_broker import (
+    ExecutionBroker,
+    TestExecutionBackend,
+    TestStatus,
+)
 from app.services.local_qa_runner import LocalSubprocessQARunner
 from app.workflow.state import SDLCState
 from app.workflow.teams import run_ba_team, run_dev_team, run_test_team
@@ -37,8 +41,40 @@ def _summarize_qa_failure(summary: str, logs: str) -> str:
 
 
 def _qa_error_hash(feedback: str) -> str:
-    normalized = " ".join(feedback.split())
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    normalized = re.sub(r"\bin\s+\d+(?:\.\d+)?s\b", "", feedback, flags=re.IGNORECASE)
+    normalized = re.sub(
+        r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?"
+        r"(?:Z|[+-]\d{2}:?\d{2})?\b",
+        "",
+        normalized,
+    )
+    normalized = re.sub(
+        r"\b\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z| UTC)?\b",
+        "",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    normalized = re.sub(r"0x[0-9a-f]+", "<address>", normalized, flags=re.IGNORECASE)
+
+    test_list = re.search(r"(?m)^Failed tests:\s*(.+)$", normalized)
+    failed_tests = (
+        [name.strip() for name in test_list.group(1).split(",") if name.strip()]
+        if test_list
+        else re.findall(r"(?m)^(?:FAILED|ERROR)\s+([^\s]+)", normalized)
+    )
+    error_types = re.findall(
+        r"(?im)^\s*(?:E\s+)?([A-Za-z_]\w*(?:Error|Exception))(?::[^\n]*)?",
+        normalized,
+    )
+    stable_parts = [
+        f"tests:{','.join(dict.fromkeys(failed_tests))}",
+        f"errors:{','.join(dict.fromkeys(error_types))}",
+    ]
+    if failed_tests or error_types:
+        signature = "|".join(part for part in stable_parts if not part.endswith(":"))
+    else:
+        signature = " ".join(normalized.split())
+    return hashlib.sha256(signature.encode("utf-8")).hexdigest()
 
 
 def build_sdlc_graph(
@@ -108,6 +144,11 @@ def build_sdlc_graph(
         if str(state.get("approval_decision", "")).upper() == "APPROVED":
             return "dev_implementation"
         return "escalate_human"
+
+    def route_after_dev(state: SDLCState) -> str:
+        if state.get("dev_error"):
+            return "escalate_human"
+        return "dev_approval_gate"
 
     async def dev_node(state: SDLCState) -> dict:
         async with db_factory() as db:
@@ -203,6 +244,16 @@ def build_sdlc_graph(
         return "dev_implementation"
 
     async def escalate_node(state: SDLCState) -> dict:
+        dev_error = state.get("dev_error")
+        if dev_error:
+            return {
+                "escalated": True,
+                "final_report": (
+                    f"Task {state['task_id']} stopped before QA because DEV could not apply "
+                    f"its corrected patch ({dev_error.get('code', 'DEV_ERROR')}): "
+                    f"{dev_error.get('message', 'Human intervention is required.')}"
+                ),
+            }
         if str(state.get("approval_decision", "")).upper() == "REJECTED":
             return {
                 "escalated": True,
@@ -261,7 +312,14 @@ def build_sdlc_graph(
             "escalate_human": "escalate_human",
         },
     )
-    graph.add_edge("dev_implementation", "dev_approval_gate")
+    graph.add_conditional_edges(
+        "dev_implementation",
+        route_after_dev,
+        {
+            "dev_approval_gate": "dev_approval_gate",
+            "escalate_human": "escalate_human",
+        },
+    )
     graph.add_conditional_edges(
         "dev_approval_gate",
         route_after_dev_approval,
