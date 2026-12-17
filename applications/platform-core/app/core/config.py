@@ -1,5 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -54,6 +56,8 @@ class Settings(BaseSettings):
     cleanup_max_size_mb: int = Field(default=100, ge=1)
     cleanup_interval_hours: int = Field(default=24, ge=1)
 
+    sandbox_mode: Literal["local", "docker"] = "local"
+    local_qa_timeout_sec: int = Field(default=45, ge=1, le=60)
     docker_proxy_url: str = ""
     sandbox_enabled: bool = False
     sandbox_image: str = Field(default="aiteam-python311-test:local", min_length=1)

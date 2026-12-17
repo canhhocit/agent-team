@@ -1,3 +1,4 @@
+import asyncio
 import re
 import uuid
 from pathlib import Path
@@ -7,8 +8,14 @@ from app.models.enums import PermissionTier
 from app.services.agent_runtime import AgentRuntime
 from app.services.execution_broker import TestExecutionBackend, TestStatus
 from app.services.git_manager import GitWorkspaceManager
+from app.services.patch_service import (
+    PatchApplyError,
+    PatchService,
+    SearchReplacePatch,
+    parse_search_replace_patches,
+)
+from app.services.repo_context import build_repo_context
 from app.services.workspace import ensure_project_workspace
-from app.services.workspace_tools import write_workspace_files
 from app.workflow.state import SDLCState
 
 
@@ -57,6 +64,20 @@ def _extract_file_blocks(text: str) -> dict[str, str]:
     return files
 
 
+def _extract_dev_outputs(
+    text: str,
+    *,
+    allow_html: bool = False,
+) -> tuple[dict[str, str], list[SearchReplacePatch]]:
+    files = _extract_file_blocks(text)
+    patches = parse_search_replace_patches(text)
+    if allow_html and not files and not patches:
+        html_code = _extract_code_block(text, "html")
+        if html_code and ("<html" in html_code.lower() or "<!doctype" in html_code.lower()):
+            files["index.html"] = html_code
+    return files, patches
+
+
 async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession) -> dict:
     """Phase 7: BA Team scales from 1 agent (SMALL) to 4 agents (LARGE)."""
     pid = uuid.UUID(state["project_id"])
@@ -64,18 +85,28 @@ async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession)
     wid = uuid.UUID(state["workflow_run_id"])
     goal = state["goal"]
     complexity = state.get("complexity", "MEDIUM")
+    ws_dir = ensure_project_workspace(state["project_code"])
+    source_dir = Path(ws_dir) / "source"
+    repo_context = await asyncio.to_thread(build_repo_context, source_dir, goal)
+    repo_context_section = (
+        "\n\n[Lightweight repository map and relevant source snippets]\n"
+        f"{repo_context}"
+    )
 
     ba_notes: dict[str, str] = {}
 
     if complexity == "SMALL":
         srs = await runtime.run_agent(
             db, agent_code="ba_lead", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=f"Write a brief, actionable 1-page spec (sections, UI, colors, interactions) for:\n{goal}",
+            prompt=(
+                f"Write a brief, actionable 1-page spec (sections, UI, colors, interactions) for:\n"
+                f"{goal}{repo_context_section}"
+            ),
         )
     elif complexity == "MEDIUM":
         req = await runtime.run_agent(
             db, agent_code="ba_requirement", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=f"Extract functional requirements and API endpoints for:\n{goal}",
+            prompt=f"Extract functional requirements and API endpoints for:\n{goal}{repo_context_section}",
         )
         ba_notes["requirement"] = req["content"][:500]
         srs = await runtime.run_agent(
@@ -85,7 +116,7 @@ async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession)
     else:
         req = await runtime.run_agent(
             db, agent_code="ba_requirement", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=f"Analyze functional requirements and user stories for:\n{goal}",
+            prompt=f"Analyze functional requirements and user stories for:\n{goal}{repo_context_section}",
         )
         sys_an = await runtime.run_agent(
             db, agent_code="ba_system", project_id=pid, task_id=tid, workflow_run_id=wid,
@@ -114,7 +145,6 @@ async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession)
         agent_code="ba_lead",
         required_tier=PermissionTier.WRITE_WORKSPACE,
     )
-    ws_dir = ensure_project_workspace(state["project_code"])
     docs_dir = Path(ws_dir) / "documents"
     docs_dir.mkdir(parents=True, exist_ok=True)
     srs_file = docs_dir / f"SRS_{state['task_id'][:8]}.md"
@@ -143,9 +173,27 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
     source_dir = Path(ws_dir) / "source"
     git_mgr = GitWorkspaceManager(source_dir)
     branch = git_mgr.ensure_repo_and_branch(f"feat/task-{state['task_id'][:8]}")
+    repo_context = await asyncio.to_thread(build_repo_context, source_dir, state["goal"])
+    repo_context_section = (
+        "\n\n[Lightweight repository map and relevant source snippets]\n"
+        f"{repo_context}"
+    )
+    patch_guidance = (
+        "\nFor changes to existing files, prefer a `patch-json` block with an exact, unique "
+        "search_block and replacement. Preserve indentation and encode newlines as \\n. Example:\n"
+        "```patch-json\n"
+        '[{"file_path":"app/example.py","search_block":"old exact text\\n",'
+        '"replace_block":"new exact text\\n"}]\n'
+        "```\n"
+        "Use `file` blocks for new files or when a full-file replacement is necessary. "
+        "All file_path values must be relative to the source directory."
+    )
 
     bugs_context = ""
-    if state.get("bugs"):
+    qa_feedback = state.get("qa_feedback", "").strip()
+    if qa_feedback:
+        bugs_context = f"\n\nQA feedback for this repair:\n{qa_feedback[:1800]}"
+    elif state.get("bugs"):
         bugs_context = "\n\nFix these reported bugs:\n" + "\n".join(f"- {b}" for b in state["bugs"])
 
     spec_ctx = state.get("srs_summary", state["goal"])
@@ -159,12 +207,13 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
             prompt=(
                 f"Implement the complete frontend as a single self-contained HTML file (inline CSS/JS) "
                 f"inside a ```html code block on branch {branch}.\nGoal: {state['goal']}\nSpec:\n{spec_ctx}{bugs_context}"
+                f"{repo_context_section}{patch_guidance}"
             ),
         )
     else:
         arch = await runtime.run_agent(
             db, agent_code="dev_architect", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=f"Design architecture for:\n{spec_ctx}{bugs_context}",
+            prompt=f"Design architecture for:\n{spec_ctx}{repo_context_section}{bugs_context}",
         )
         arch_summary = arch["content"][:1000]
         stack_context = f"{state['goal']}\n{arch['content']}".lower()
@@ -178,7 +227,8 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
         be = await runtime.run_agent(
             db, agent_code="dev_backend", project_id=pid, task_id=tid, workflow_run_id=wid,
             prompt=(
-                f"Implement the backend on branch {branch} based on:\n{arch['content']}{bugs_context}\n"
+                f"Implement the backend on branch {branch} based on:\n{arch['content']}"
+                f"{repo_context_section}{bugs_context}{patch_guidance}\n"
                 "Return each complete source or test file as a fenced block in this exact format:\n"
                 "```file path=relative/path\nfile contents\n```\n"
                 f"Use only paths inside the project source directory. Include tests when appropriate.{test_guidance}"
@@ -188,7 +238,8 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
         fe = await runtime.run_agent(
             db, agent_code="dev_frontend", project_id=pid, task_id=tid, workflow_run_id=wid,
             prompt=(
-                f"Implement the frontend on branch {branch} based on:\n{arch['content']}{bugs_context}\n"
+                f"Implement the frontend on branch {branch} based on:\n{arch['content']}"
+                f"{repo_context_section}{bugs_context}{patch_guidance}\n"
                 "Return each complete frontend source or test file as a fenced block in this exact format:\n"
                 "```file path=relative/path\nfile contents\n```\n"
                 "Use only paths inside the project source directory."
@@ -203,44 +254,93 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
 
     backend_files: dict[str, str] = {}
     frontend_files: dict[str, str] = {}
+    backend_patches: list[SearchReplacePatch] = []
+    frontend_patches: list[SearchReplacePatch] = []
     if complexity == "SMALL":
-        html_code = _extract_code_block(fe["content"], "html")
-        if html_code and ("<html" in html_code.lower() or "<!doctype" in html_code.lower()):
-            frontend_files["index.html"] = html_code
+        frontend_files, frontend_patches = _extract_dev_outputs(
+            fe["content"],
+            allow_html=True,
+        )
     else:
-        backend_files = _extract_file_blocks(be["content"])
-        frontend_files = _extract_file_blocks(fe["content"])
-        if not frontend_files:
-            html_code = _extract_code_block(fe["content"], "html")
-            if html_code and ("<html" in html_code.lower() or "<!doctype" in html_code.lower()):
-                frontend_files["index.html"] = html_code
-        if not backend_files:
-            raise ValueError("Backend agent did not return any valid project files")
-        if not frontend_files:
-            raise ValueError("Frontend agent did not return any valid project files")
-
-    output_files: dict[str, str] = {}
-    if complexity != "SMALL":
-        duplicate_paths = backend_files.keys() & frontend_files.keys()
-        if duplicate_paths:
-            raise ValueError(f"DEV agents returned duplicate files: {', '.join(sorted(duplicate_paths))}")
-        output_files.update(backend_files)
-    output_files.update(frontend_files)
-
-    if frontend_files:
-        await runtime.require_permission(
-            db,
-            agent_code="dev_frontend",
-            required_tier=PermissionTier.WRITE_WORKSPACE,
-        )
-    if backend_files:
-        await runtime.require_permission(
-            db,
-            agent_code="dev_backend",
-            required_tier=PermissionTier.WRITE_WORKSPACE,
+        backend_files, backend_patches = _extract_dev_outputs(be["content"])
+        frontend_files, frontend_patches = _extract_dev_outputs(
+            fe["content"],
+            allow_html=True,
         )
 
-    written_files = write_workspace_files(source_dir, output_files)
+    def collect_output_files() -> dict[str, str]:
+        if complexity != "SMALL":
+            duplicate_paths = backend_files.keys() & frontend_files.keys()
+            if duplicate_paths:
+                raise ValueError(
+                    f"DEV agents returned duplicate files: {', '.join(sorted(duplicate_paths))}"
+                )
+            return {**backend_files, **frontend_files}
+        return dict(frontend_files)
+
+    def collect_patches() -> list[SearchReplacePatch]:
+        return [*backend_patches, *frontend_patches]
+
+    output_files = collect_output_files()
+    patches = collect_patches()
+    if not output_files and not patches:
+        raise ValueError("DEV agents returned no valid file blocks or search/replace patches")
+
+    async def require_write_permissions() -> None:
+        if frontend_files or frontend_patches:
+            await runtime.require_permission(
+                db,
+                agent_code="dev_frontend",
+                required_tier=PermissionTier.WRITE_WORKSPACE,
+            )
+        if backend_files or backend_patches:
+            await runtime.require_permission(
+                db,
+                agent_code="dev_backend",
+                required_tier=PermissionTier.WRITE_WORKSPACE,
+            )
+
+    await require_write_permissions()
+    patch_service = PatchService()
+    try:
+        written_files = patch_service.apply_changes(source_dir, patches, output_files)
+    except PatchApplyError as patch_error:
+        correction_agent = (
+            "dev_backend" if backend_files or backend_patches else "dev_frontend"
+        )
+        correction = await runtime.run_agent(
+            db,
+            agent_code=correction_agent,
+            project_id=pid,
+            task_id=tid,
+            workflow_run_id=wid,
+            prompt=(
+                f"Your previous workspace changes were rejected and nothing was written.\n"
+                f"Validation error: {patch_error}\n"
+                f"Task: {state['goal']}\n"
+                f"{repo_context_section}\n"
+                "Correct only the rejected patch/file output. Return a valid patch-json block "
+                "with an exact unique search_block, or a valid file block. Do not repeat the "
+                "same invalid change."
+            ),
+        )
+        if correction_agent == "dev_backend":
+            be = correction
+            be_summary = correction["content"][:600]
+            backend_files, backend_patches = _extract_dev_outputs(correction["content"])
+        else:
+            fe = correction
+            frontend_files, frontend_patches = _extract_dev_outputs(
+                correction["content"],
+                allow_html=True,
+            )
+        output_files = collect_output_files()
+        patches = collect_patches()
+        if not output_files and not patches:
+            raise PatchApplyError("DEV correction returned no valid file blocks or patches.") from patch_error
+        await require_write_permissions()
+        written_files = patch_service.apply_changes(source_dir, patches, output_files)
+
     await runtime.require_permission(
         db,
         agent_code="dev_lead",

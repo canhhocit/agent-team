@@ -1,13 +1,16 @@
+import asyncio
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.db.session import get_db
 from app.models.enums import TaskStatus
 from app.models.tables import AgentExecution, LlmUsageLog, Project, Task, WorkflowRun
 from app.schemas.platform import TaskCreate, TaskOut
 from app.services.audit import record_audit_log
+from app.services.git_diff import GitDiffError, task_git_diff
 from app.services.workflow_runner import WorkflowRunner
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
@@ -71,6 +74,28 @@ async def get_task(task_id: uuid.UUID, db: AsyncSession = Depends(get_db)) -> Ta
     if not task:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
     return task
+
+
+@router.get("/{task_id}/diff")
+async def get_task_diff(task_id: uuid.UUID, db: AsyncSession = Depends(get_db)) -> dict:
+    task = await db.scalar(select(Task).where(Task.id == task_id))
+    if not task:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    project = await db.scalar(select(Project).where(Project.id == task.project_id))
+    if not project:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    workspace_root = get_settings().workspace_root.resolve()
+    source_dir = (workspace_root / project.code / "source").resolve()
+    if source_dir == workspace_root or not source_dir.is_relative_to(workspace_root):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid workspace path")
+    try:
+        return await asyncio.to_thread(task_git_diff, source_dir, task.id)
+    except GitDiffError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Could not load task diff: {exc}",
+        ) from exc
 
 
 @router.get("/{task_id}/details")

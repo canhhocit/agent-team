@@ -137,6 +137,10 @@ class WorkflowRunner:
                 "goal": goal_text,
                 "loop_count": 0,
                 "max_loops": task.max_retries,
+                "retry_count": 0,
+                "max_retries": task.max_retries,
+                "last_error_hash": "",
+                "qa_feedback": "",
             }
             user_id = notify_user_id or project.created_by
 
@@ -208,6 +212,10 @@ class WorkflowRunner:
             wf = await db.scalar(select(WorkflowRun).where(WorkflowRun.id == wf_id))
             if not task or not wf:
                 return
+            task.retry_count = int(
+                result.get("retry_count", result.get("loop_count", task.retry_count))
+            )
+            wf.loop_count = task.retry_count
 
             if "__interrupt__" in result:
                 interrupts = result["__interrupt__"]
@@ -255,7 +263,6 @@ class WorkflowRunner:
             escalated = bool(result.get("escalated", False))
             task.status = TaskStatus.ESCALATED.value if escalated else TaskStatus.COMPLETED.value
             wf.status = WorkflowStatus.WF_ESCALATED.value if escalated else WorkflowStatus.WF_COMPLETED.value
-            wf.loop_count = int(result.get("loop_count", 0))
             await record_audit_log(
                 db,
                 actor_type="SYSTEM",

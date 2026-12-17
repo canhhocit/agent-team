@@ -120,6 +120,8 @@ services:
       LITELLM_URL: http://litellm:4000
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-aiteam-master-change-me}
       DOCKER_PROXY_URL: http://docker-proxy:2375
+      SANDBOX_MODE: ${SANDBOX_MODE:-docker}
+      LOCAL_QA_TIMEOUT_SEC: ${LOCAL_QA_TIMEOUT_SEC:-45}
       SANDBOX_ENABLED: ${SANDBOX_ENABLED:-false}
       SANDBOX_IMAGE: ${SANDBOX_IMAGE:-aiteam-python311-test:local}
       SANDBOX_HOST_WORKSPACE_ROOT: ${SANDBOX_HOST_WORKSPACE_ROOT:-}

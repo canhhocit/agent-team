@@ -1,4 +1,5 @@
 import os
+import subprocess
 import uuid
 from decimal import Decimal
 from pathlib import Path
@@ -200,15 +201,59 @@ def test_extract_file_blocks_parses_project_paths():
 
 async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
     factory, tmp_path = db_env
+    get_settings().litellm_url = "http://mock-litellm"
     backend_prompts: list[str] = []
+    backend_attempts = 0
+
+    source_dir = tmp_path / "workspace" / "lib" / "source"
+    (source_dir / "app").mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=source_dir, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=source_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Workflow test"],
+        cwd=source_dir,
+        check=True,
+        capture_output=True,
+    )
+    (source_dir / "app" / "main.py").write_text(
+        "from fastapi import FastAPI\n"
+        "app = FastAPI()\n"
+        "def status() -> dict:\n"
+        '    """Return API status."""\n'
+        '    return {"status": "ok"}\n'
+        "# legacy marker\n"
+        "# JWT login route\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=source_dir, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "chore: base API"],
+        cwd=source_dir,
+        check=True,
+        capture_output=True,
+    )
 
     def llm_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal backend_attempts
         import json
         body = json.loads(request.content.decode("utf-8"))
         sys_prompt = body["messages"][0]["content"]
         if "backend" in sys_prompt.lower():
             backend_prompts.append(body["messages"][-1]["content"])
-            content = "```file path=app/main.py\nfrom fastapi import FastAPI\napp = FastAPI()\n```"
+            marker = "# legacy marker" if backend_attempts == 0 else "# updated marker"
+            replacement = "# updated marker" if backend_attempts == 0 else "# repaired marker"
+            backend_attempts += 1
+            content = (
+                "```patch-json\n"
+                '[{"file_path":"app/main.py",'
+                f'"search_block":"{marker}\\n","replace_block":"{replacement}\\n"}}]'
+                "\n```"
+            )
         elif "frontend" in sys_prompt.lower():
             content = "```file path=index.html\n<!doctype html><html><body>Demo</body></html>\n```"
         else:
@@ -250,7 +295,13 @@ async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
         runtime,
         factory,
         test_backend=FakeTestBackend(
-            TestExecutionResult(TestStatus.FAIL, "Test failed.", "AssertionError: expected 2", 1),
+            TestExecutionResult(
+                TestStatus.FAIL,
+                "Test failed.",
+                "FAILED tests/test_auth.py::test_rejects_bad_token - AssertionError\n"
+                "Traceback (most recent call last):\nAssertionError: expected 2",
+                1,
+            ),
             TestExecutionResult(TestStatus.PASS, "Python test suite passed.", "1 passed", 0),
         ),
     )
@@ -265,6 +316,7 @@ async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
     final_state = await graph.ainvoke(Command(resume="APPROVED"), config=cfg)
     assert final_state["quality_passed"] is True
     assert final_state["loop_count"] == 1
+    assert final_state["retry_count"] == 1
     assert [attempt["status"] for attempt in final_state["test_attempts"]] == [
         TestStatus.FAIL.value,
         TestStatus.PASS.value,
@@ -274,8 +326,96 @@ async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
     assert final_state["git_branch"].startswith("feat/task-")
     assert "pyproject.toml" in backend_prompts[0]
     assert "tests/test_*.py" in backend_prompts[0]
-    assert (tmp_path / "workspace" / "lib" / "source" / "app" / "main.py").exists()
+    assert "Lightweight repository map" in backend_prompts[0]
+    assert "def status() -> dict" in backend_prompts[0]
+    assert "QA feedback for this repair" in backend_prompts[1]
+    assert "test_rejects_bad_token" in backend_prompts[1]
+    assert "# repaired marker" in (source_dir / "app" / "main.py").read_text(encoding="utf-8")
     assert (tmp_path / "workspace" / "lib" / "source" / "index.html").exists()
+
+
+async def test_sdlc_workflow_stops_on_repeated_qa_failure(db_env):
+    factory, tmp_path = db_env
+    backend_prompts: list[str] = []
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        body = json.loads(request.content.decode("utf-8"))
+        system_prompt = body["messages"][0]["content"].lower()
+        if "backend" in system_prompt:
+            backend_prompts.append(body["messages"][-1]["content"])
+            content = "```file path=app/main.py\nfrom fastapi import FastAPI\napp = FastAPI()\n```"
+        elif "frontend" in system_prompt:
+            content = "```file path=index.html\n<!doctype html><html><body>Demo</body></html>\n```"
+        else:
+            content = "Generated structured output"
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_cost": 0.001},
+            },
+        )
+
+    async with factory() as db:
+        await ensure_default_agents(db)
+        project = Project(
+            code="repeat-qa",
+            name="Repeated QA",
+            workspace_path=str(tmp_path / "workspace" / "repeat-qa"),
+            autonomy_mode="A",
+        )
+        db.add(project)
+        await db.flush()
+        task = Task(project_id=project.id, title="Build API", description="Build a small FastAPI API")
+        db.add(task)
+        await db.flush()
+        workflow = WorkflowRun(task_id=task.id, thread_id="thread-repeat-qa")
+        db.add(workflow)
+        await db.commit()
+        initial_state = {
+            "project_id": str(project.id),
+            "project_code": project.code,
+            "task_id": str(task.id),
+            "workflow_run_id": str(workflow.id),
+            "autonomy_mode": "A",
+            "complexity": "MEDIUM",
+            "goal": "Build a small FastAPI API",
+            "retry_count": 0,
+            "max_retries": 3,
+            "last_error_hash": "",
+            "qa_feedback": "",
+        }
+
+    repeated_failure = TestExecutionResult(
+        TestStatus.FAIL,
+        "pytest reported a failure.",
+        "FAILED tests/test_api.py::test_rejects_invalid_input - AssertionError\n"
+        "Traceback (most recent call last):\nAssertionError: expected 400",
+        1,
+    )
+    backend = FakeTestBackend(
+        repeated_failure,
+        repeated_failure,
+        TestExecutionResult(TestStatus.PASS, "Python test suite passed.", "1 passed", 0),
+    )
+    runtime = AgentRuntime(gateway=LLMGatewayClient(transport=httpx.MockTransport(llm_handler)))
+    graph = build_sdlc_graph(runtime, factory, test_backend=backend)
+
+    final_state = await graph.ainvoke(
+        initial_state,
+        config={"configurable": {"thread_id": "thread-repeat-qa"}},
+    )
+
+    assert final_state["test_status"] == TestStatus.FAIL.value
+    assert final_state["retry_count"] == 1
+    assert len(final_state["test_attempts"]) == 2
+    assert "same failure" in final_state["retry_stop_reason"]
+    assert len(backend.results) == 1
+    assert len(backend_prompts) == 2
+    assert "test_rejects_invalid_input" in backend_prompts[1]
 
 
 async def test_small_task_runs_only_3_agents(db_env):

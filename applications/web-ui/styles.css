@@ -455,6 +455,40 @@ html, body {
   background: rgba(0, 0, 0, 0.4); padding: 10px; border-radius: 8px;
   max-height: 200px; overflow-y: auto; white-space: pre-wrap; color: #cbd5e1;
 }
+.approval-review {
+  display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 0.7fr);
+  gap: 10px; min-width: 0;
+}
+.approval-review-panel {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0;
+  padding: 10px; border-radius: 9px;
+  background: rgba(0, 0, 0, 0.28); border: 1px solid var(--glass-border);
+}
+.approval-review-title {
+  display: flex; align-items: center; gap: 8px;
+  font: 600 10px var(--font-mono); letter-spacing: 0.06em;
+  color: var(--text-secondary); text-transform: uppercase;
+}
+.approval-diff-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.diff-file { min-width: 0; border: 1px solid rgba(148, 163, 184, 0.14); border-radius: 7px; }
+.diff-file summary {
+  padding: 7px 9px; color: #cbd5e1; cursor: pointer;
+  font: 11px var(--font-mono); overflow-wrap: anywhere;
+}
+.diff-file summary:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.diff-lines, .approval-qa-log {
+  max-height: 280px; overflow: auto; margin: 0; padding: 8px;
+  background: rgba(3, 5, 10, 0.72); border-radius: 0 0 7px 7px;
+  color: #cbd5e1; font: 11px/1.55 var(--font-mono);
+}
+.diff-lines code { display: block; min-width: max-content; }
+.diff-line { display: block; min-height: 1.55em; }
+.diff-added { color: #86efac; background: rgba(16, 185, 129, 0.12); }
+.diff-removed { color: #fda4af; background: rgba(244, 63, 94, 0.12); }
+.diff-file-header { color: #94a3b8; }
+.diff-hunk { color: #7dd3fc; background: rgba(56, 189, 248, 0.08); }
+.approval-review-empty { color: var(--text-muted); font-size: 11px; line-height: 1.5; }
+.approval-qa-log { white-space: pre-wrap; overflow-wrap: anywhere; }
 .approval-actions { display: flex; gap: 8px; justify-content: flex-end; }
 
 /* Workspace Split */
@@ -564,4 +598,9 @@ html, body {
   .app-shell { grid-template-columns: 1fr; height: auto; overflow-y: auto; }
   html, body { overflow: auto; }
   .command-grid, .workspace-split, .kpi-row { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 700px) {
+  .approvals-grid { grid-template-columns: minmax(0, 1fr); }
+  .approval-review { grid-template-columns: minmax(0, 1fr); }
 }

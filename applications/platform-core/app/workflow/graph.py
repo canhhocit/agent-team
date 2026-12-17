@@ -1,13 +1,44 @@
+import hashlib
+import re
 from typing import Any
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.services.agent_runtime import AgentRuntime
 from app.services.execution_broker import ExecutionBroker, TestExecutionBackend, TestStatus
+from app.services.local_qa_runner import LocalSubprocessQARunner
 from app.workflow.state import SDLCState
 from app.workflow.teams import run_ba_team, run_dev_team, run_test_team
+
+QA_FEEDBACK_LIMIT = 1800
+
+
+def _summarize_qa_failure(summary: str, logs: str) -> str:
+    failed_tests = [
+        name[:160]
+        for name in dict.fromkeys(re.findall(r"(?m)^(?:FAILED|ERROR)\s+([^\s]+)", logs))
+    ][:5]
+    header_parts = []
+    if failed_tests:
+        header_parts.append(f"Failed tests: {', '.join(failed_tests)}")
+    if summary.strip():
+        header_parts.append(f"QA: {summary.strip()[:400]}")
+    header = "\n".join(header_parts) or "QA reported a failure."
+    if not logs.strip():
+        return header[:QA_FEEDBACK_LIMIT]
+    label = "\nFailure details:\n"
+    available = QA_FEEDBACK_LIMIT - len(header) - len(label)
+    if available <= 0:
+        return header[:QA_FEEDBACK_LIMIT]
+    return f"{header}{label}{logs.strip()[-available:]}"
+
+
+def _qa_error_hash(feedback: str) -> str:
+    normalized = " ".join(feedback.split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 def build_sdlc_graph(
@@ -17,7 +48,15 @@ def build_sdlc_graph(
     test_backend: TestExecutionBackend | None = None,
 ):
     """Build the configurable LangGraph SDLC workflow with HITL approval and loop guard."""
-    execution_backend = test_backend or ExecutionBroker()
+    if test_backend is not None:
+        execution_backend = test_backend
+    else:
+        settings = get_settings()
+        execution_backend = (
+            LocalSubprocessQARunner(settings)
+            if settings.sandbox_mode == "local"
+            else ExecutionBroker(settings=settings)
+        )
 
     async def request_approval(
         state: SDLCState,
@@ -97,12 +136,40 @@ def build_sdlc_graph(
         async with db_factory() as db:
             res = await run_test_team(state, execution_backend, runtime, db)
             await db.commit()
-        loop_count = int(state.get("loop_count", 0))
-        if res["test_status"] == TestStatus.FAIL.value:
-            loop_count += 1
+        retry_count = int(state.get("retry_count", state.get("loop_count", 0)))
+        max_retries = int(state.get("max_retries", state.get("max_loops", 3)))
+        if retry_count < 0 or max_retries < 0:
+            raise ValueError("QA retry counters must not be negative.")
         attempts = list(state.get("test_attempts", []))
-        attempts.append(res.pop("test_attempt"))
-        res["loop_count"] = loop_count
+        attempt = res.pop("test_attempt")
+        attempts.append(attempt)
+        res["max_retries"] = max_retries
+        res["max_loops"] = max_retries
+        res["qa_retry_allowed"] = False
+        res["retry_stop_reason"] = ""
+        if res["test_status"] == TestStatus.FAIL.value:
+            feedback = _summarize_qa_failure(
+                attempt.get("summary", ""),
+                attempt.get("logs", ""),
+            )
+            error_hash = _qa_error_hash(feedback)
+            previous_hash = state.get("last_error_hash", "")
+            res["qa_feedback"] = feedback
+            res["last_error_hash"] = error_hash
+            res["bugs"] = [feedback]
+            if previous_hash and error_hash == previous_hash:
+                res["retry_stop_reason"] = (
+                    "Stopped early because QA produced the same failure as the previous attempt."
+                )
+            elif retry_count >= max_retries:
+                res["retry_stop_reason"] = (
+                    f"Stopped because the maximum of {max_retries} QA repair retries was reached."
+                )
+            else:
+                retry_count += 1
+                res["qa_retry_allowed"] = True
+        res["retry_count"] = retry_count
+        res["loop_count"] = retry_count
         res["test_attempts"] = attempts
         return res
 
@@ -116,8 +183,10 @@ def build_sdlc_graph(
                 "git_branch": state.get("git_branch", ""),
                 "test_status": state.get("test_status", TestStatus.UNVERIFIED.value),
                 "quality_passed": bool(state.get("quality_passed", False)),
-                "test_report": state.get("test_report", "")[:700],
+                "test_report": state.get("test_report", "")[:1800],
                 "bugs": state.get("bugs", [])[:5],
+                "retry_count": state.get("retry_count", 0),
+                "retry_stop_reason": state.get("retry_stop_reason", ""),
             },
         )
 
@@ -129,7 +198,7 @@ def build_sdlc_graph(
             if test_status == TestStatus.PASS.value:
                 return "final_report"
             return "escalate_human"
-        if int(state.get("loop_count", 0)) >= int(state.get("max_loops", 3)):
+        if not state.get("qa_retry_allowed", False):
             return "escalate_human"
         return "dev_implementation"
 
@@ -154,8 +223,10 @@ def build_sdlc_graph(
         return {
             "escalated": True,
             "final_report": (
-                f"Task {state['task_id']} escalated after {state.get('loop_count', 0)} "
-                f"DEV-TEST loops. Remaining bugs: {state.get('bugs', [])}"
+                f"Task {state['task_id']} escalated after "
+                f"{state.get('retry_count', state.get('loop_count', 0))} "
+                f"QA repair retries. {state.get('retry_stop_reason', 'Human intervention is required.')}\n"
+                f"Remaining bugs: {state.get('bugs', [])}"
             ),
         }
 

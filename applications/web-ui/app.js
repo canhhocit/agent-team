@@ -11,6 +11,7 @@ const state = {
   models: [],
   agents: [],
   approvals: [],
+  approvalDiffs: {},
   files: [],
   currentFile: null,
   previewHtml: false,
@@ -264,6 +265,79 @@ function renderExecutions(executions) {
 }
 
 /* ---------------- Approvals ---------------- */
+async function loadApprovalDiff(approval) {
+  if (!["DEV_CHANGE_APPROVAL", "QA_RESULT_APPROVAL"].includes(approval.action_type)) {
+    return null;
+  }
+  if (state.approvalDiffs[approval.task_id]) {
+    return state.approvalDiffs[approval.task_id];
+  }
+  try {
+    const diff = await api(`/tasks/${encodeURIComponent(approval.task_id)}/diff`);
+    state.approvalDiffs[approval.task_id] = diff;
+    return diff;
+  } catch (error) {
+    return { files: [], message: `Không thể tải diff: ${error.message}` };
+  }
+}
+
+function renderDiffLines(diff) {
+  return diff
+    .split(/\r?\n/)
+    .map((line) => {
+      let className = "diff-context";
+      if (line.startsWith("+++") || line.startsWith("---")) className = "diff-file-header";
+      else if (line.startsWith("+")) className = "diff-added";
+      else if (line.startsWith("-")) className = "diff-removed";
+      else if (line.startsWith("@@")) className = "diff-hunk";
+      return `<span class="diff-line ${className}">${escapeHtml(line || " ")}</span>`;
+    })
+    .join("");
+}
+
+function renderApprovalReview(approval, diff) {
+  const action = approval.action_type;
+  const qaStatus = approval.payload?.test_status || "";
+  const qaReport = approval.payload?.test_report || "";
+  const qaFallback =
+    action === "BA_SRS_APPROVAL"
+      ? "QA sẽ chạy sau khi SRS được duyệt và DEV hoàn tất."
+      : action === "DEV_CHANGE_APPROVAL"
+        ? "QA sẽ chạy sau khi thay đổi được duyệt."
+        : "Chưa có báo cáo QA cho yêu cầu này.";
+
+  let diffContent = `<div class="approval-review-empty">Diff chưa khả dụng ở bước này.</div>`;
+  if (diff?.message) {
+    diffContent = `<div class="approval-review-empty">${escapeHtml(diff.message)}</div>`;
+  } else if (diff?.files?.length) {
+    diffContent = diff.files
+      .map(
+        (file, index) => `
+        <details class="diff-file" ${index === 0 ? "open" : ""}>
+          <summary>${escapeHtml(file.path)}</summary>
+          <pre class="diff-lines" aria-label="Git diff: ${escapeHtml(file.path)}"><code>${renderDiffLines(file.diff)}</code></pre>
+        </details>`
+      )
+      .join("");
+    if (diff.truncated) {
+      diffContent += `<div class="approval-review-empty">Diff đã được giới hạn để giữ giao diện nhẹ.</div>`;
+    }
+  }
+
+  const statusClass = qaStatus === "PASS" ? "diff-added" : qaStatus === "FAIL" ? "diff-removed" : "";
+  return `
+    <div class="approval-review">
+      <section class="approval-review-panel" aria-label="Git diff của task">
+        <div class="approval-review-title">Git diff${diff?.files?.length ? ` · ${diff.files.length} file` : ""}</div>
+        <div class="approval-diff-list">${diffContent}</div>
+      </section>
+      <section class="approval-review-panel" aria-label="Kết quả QA">
+        <div class="approval-review-title">QA <span class="${statusClass}">${escapeHtml(qaStatus || "CHƯA CHẠY")}</span></div>
+        <pre class="approval-qa-log">${escapeHtml(qaReport || qaFallback)}</pre>
+      </section>
+    </div>`;
+}
+
 async function loadApprovals() {
   state.approvals = await api("/approvals");
   const badge = $("approvalBadge");
@@ -279,14 +353,13 @@ async function loadApprovals() {
     box.innerHTML = `<div class="empty-state">Không có yêu cầu phê duyệt nào đang chờ.</div>`;
     return;
   }
-  box.innerHTML = state.approvals
-    .map(
-      (ap) => {
+  const cards = await Promise.all(state.approvals.map(async (ap) => {
+        const diff = await loadApprovalDiff(ap);
         const preview =
           ap.payload?.srs_summary ||
           ap.payload?.dev_summary ||
-          ap.payload?.test_report ||
-          JSON.stringify(ap.payload, null, 2);
+          (!ap.payload?.test_report && JSON.stringify(ap.payload, null, 2)) ||
+          "";
         return `
     <div class="approval-card">
       <div class="exec-head">
@@ -294,22 +367,24 @@ async function loadApprovals() {
         <span class="status-badge st-AP_PENDING">${escapeHtml(ap.action_type)}</span>
       </div>
       <div class="mono-label">Yêu cầu bởi: ${escapeHtml(ap.requested_by_agent)}</div>
-      <div class="approval-preview">${escapeHtml(preview)}</div>
+      ${preview ? `<div class="approval-preview">${escapeHtml(preview)}</div>` : ""}
+      ${renderApprovalReview(ap, diff)}
       <div class="approval-actions">
         <button class="btn btn-danger btn-sm" data-decide="REJECTED" data-id="${ap.id}">Từ chối</button>
         <button class="btn btn-emerald btn-sm" data-decide="APPROVED" data-id="${ap.id}">Phê duyệt</button>
       </div>
-    </div>`
-      }
-    )
-    .join("");
+    </div>`;
+      }));
+  box.innerHTML = cards.join("");
 
   box.querySelectorAll("[data-decide]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      const approval = state.approvals.find((item) => item.id === btn.dataset.id);
       await api(`/approvals/${btn.dataset.id}/decide`, {
         method: "POST",
         body: JSON.stringify({ decision: btn.dataset.decide, decided_by_user: 1 }),
       });
+      if (approval) delete state.approvalDiffs[approval.task_id];
       toast(`Đã ${btn.dataset.decide === "APPROVED" ? "phê duyệt" : "từ chối"}`);
       await Promise.all([loadApprovals(), loadTasks()]);
     });

@@ -23,14 +23,14 @@ if (-not (Test-Path (Join-Path $VenvDir "Scripts\python.exe"))) {
         if ($LASTEXITCODE -ne 0) {
             throw "uv could not create the Lite virtual environment."
         }
-        & $Uv.Source pip install --no-cache --python (Join-Path $VenvDir "Scripts\python.exe") -e $CoreDir
+        & $Uv.Source pip install --no-cache --python (Join-Path $VenvDir "Scripts\python.exe") -e "${CoreDir}[qa]"
     }
     else {
         & $Python -m venv $VenvDir
         if ($LASTEXITCODE -ne 0) {
             throw "Python could not create the Lite virtual environment."
         }
-        & (Join-Path $VenvDir "Scripts\python.exe") -m pip install --no-cache-dir -e $CoreDir
+        & (Join-Path $VenvDir "Scripts\python.exe") -m pip install --no-cache-dir -e "${CoreDir}[qa]"
     }
     if ($LASTEXITCODE -ne 0) {
         throw "Lite dependencies could not be installed."

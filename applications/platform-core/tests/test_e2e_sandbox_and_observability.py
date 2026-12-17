@@ -123,6 +123,7 @@ async def test_full_e2e_library_management_and_observability(tmp_path: Path):
 
             final_state = await graph.ainvoke(Command(resume="APPROVED"), config=cfg)
             assert final_state["quality_passed"] is True
+            assert final_state["retry_count"] == 0
             assert "COMPLETED" in final_state["final_report"]
 
             # 4. Verify Observability API (/logs & /metrics)

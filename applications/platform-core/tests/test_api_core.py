@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 from cryptography.fernet import Fernet
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -141,6 +142,55 @@ async def test_project_and_task_lifecycle(test_client: AsyncClient):
     resume_res = await test_client.post(f"/api/v1/tasks/{task_id}/resume", headers=headers)
     assert resume_res.status_code == 200
     assert resume_res.json()["status"] == "RUNNING"
+
+
+async def test_task_diff_endpoint_returns_files_from_local_task_branch(test_client: AsyncClient):
+    headers = {"X-Internal-Token": "test-internal-token"}
+    project_response = await test_client.post(
+        "/api/v1/projects",
+        headers=headers,
+        json={"code": "diff-api", "name": "Diff API", "autonomy_mode": "C"},
+    )
+    assert project_response.status_code == 201
+    task_response = await test_client.post(
+        "/api/v1/tasks",
+        headers=headers,
+        json={
+            "project_code": "diff-api",
+            "title": "Update API behavior",
+            "description": "Change the return value",
+            "actor_id": "1",
+        },
+    )
+    assert task_response.status_code == 202
+    task_id = task_response.json()["id"]
+    source = get_settings().workspace_root / "diff-api" / "source"
+    source.mkdir(parents=True, exist_ok=True)
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=source, check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "API test")
+    (source / "app.py").write_text("def value():\n    return 1\n", encoding="utf-8")
+    git("add", "app.py")
+    git("commit", "-m", "chore: base")
+    task_short_id = task_id.replace("-", "")[:8]
+    branch = f"feat/task-{task_short_id}"
+    git("checkout", "-b", branch)
+    (source / "app.py").write_text("def value():\n    return 2\n", encoding="utf-8")
+    git("add", "app.py")
+    git("commit", "-m", f"feat: update project for task {task_short_id}")
+
+    diff_response = await test_client.get(f"/api/v1/tasks/{task_id}/diff", headers=headers)
+
+    assert diff_response.status_code == 200
+    diff = diff_response.json()
+    assert diff["branch"] == branch
+    assert [file["path"] for file in diff["files"]] == ["app.py"]
+    assert "-    return 1" in diff["files"][0]["diff"]
+    assert "+    return 2" in diff["files"][0]["diff"]
 
 
 def test_fernet_encryption_roundtrip():

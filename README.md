@@ -43,7 +43,7 @@ AI-Team là workspace nghiên cứu về cách tổ chức nhiều agent để x
 | RAM tham chiếu | 110.2 MiB working set khi idle trong smoke test Windows; chưa phải peak hoặc giới hạn cứng |
 | Gọi mô hình | LiteLLM hoặc provider trực tiếp được cấu hình |
 | Ghi source nhiều file | Có giới hạn kích thước và kiểm tra đường dẫn |
-| QA dựa trên bằng chứng | Có backend Docker opt-in; preset hiện tại dành cho Python 3.11, FastAPI và pytest |
+| QA dựa trên bằng chứng | Lite mặc định chạy static check + pytest trong subprocess cục bộ; Docker runner là tùy chọn |
 | Push, merge, deploy tự động | Không; workflow chỉ làm việc với Git cục bộ |
 
 ## Kiến trúc
@@ -66,7 +66,8 @@ flowchart LR
     Core --> Events["Event bus nội bộ<br/>Redis tùy chọn"]
     Flow --> LLM["Provider trực tiếp<br/>hoặc LiteLLM"]
     DEV --> Workspace["Project workspace<br/>Git branch cục bộ"]
-    QA -. "opt-in" .-> Runner["Docker test runner"]
+    QA --> LocalQA["Local subprocess<br/>(Lite mặc định)"]
+    QA -. "tùy chọn" .-> DockerQA["Docker test runner"]
 ```
 
 ### Các lớp chính
@@ -195,7 +196,7 @@ Khi giao diện yêu cầu token, nhập giá trị `INTERNAL_API_TOKEN` trong `
 |---|---|---|
 | **Lite (mặc định)** | Phát triển và dùng cục bộ, tiết kiệm tài nguyên | Platform Core, SQLite, event bus trong tiến trình |
 | **Compose** | Cần các dịch vụ hạ tầng riêng | PostgreSQL, Redis, MinIO, LiteLLM, Platform Core và Telegram bot |
-| **Sandbox profile** | Muốn thực thi pytest trong container | Compose stack cùng Docker socket proxy và image test runner |
+| **Sandbox profile** | Muốn cách ly QA trong container | Compose stack cùng Docker socket proxy và image test runner |
 
 Compose stack cần nhiều tài nguyên và không cần thiết cho lần chạy Lite đầu tiên. Lệnh khởi chạy stack đầy đủ:
 
@@ -203,7 +204,7 @@ Compose stack cần nhiều tài nguyên và không cần thiết cho lần ch�
 docker compose --env-file .env -f infrastructure/docker-compose.yml up -d --build
 ```
 
-QA sandbox phải được bật riêng bằng `SANDBOX_ENABLED=true`, build image Python 3.11 và cấu hình đúng đường dẫn workspace mà Docker daemon nhìn thấy. Thực hiện theo [hướng dẫn Local QA Runner](docs/local-qa-runner.md); đừng bật sandbox trước khi kiểm tra bind mount trên máy đích.
+Lite mặc định dùng `SANDBOX_MODE=local`: static check và `pytest -q --tb=short` chạy trong shared virtualenv với timeout tối đa 60 giây và whitelist biến môi trường. Đây **không phải sandbox**: test code chạy trên host và có thể truy cập tài nguyên máy; chỉ dùng với workspace đáng tin cậy. Muốn cách ly tốt hơn, chọn `SANDBOX_MODE=docker`, bật `SANDBOX_ENABLED=true`, build image Python 3.11 và cấu hình đúng đường dẫn workspace mà Docker daemon nhìn thấy. Xem [hướng dẫn Local QA Runner](docs/local-qa-runner.md).
 
 ## Cấu hình
 
@@ -226,8 +227,10 @@ Các giá trị mẫu nằm trong `.env.example`. Không commit `.env` thật.
 | `CLEANUP_MAX_SIZE_MB` | Ngân sách tổng cho hai thư mục | `100` MB |
 | `CLEANUP_INTERVAL_HOURS` | Chu kỳ dọn tự động | `24` |
 | `CLEANUP_ROOT` | Thư mục gốc chứa logs/artifacts | Tự nhận diện; launcher Lite đặt về repository root |
-| `SANDBOX_ENABLED` | Cho phép QA gọi Docker runner | `false` |
-| `SANDBOX_HOST_WORKSPACE_ROOT` | Workspace path phía Docker daemon | Bắt buộc nếu bật sandbox |
+| `SANDBOX_MODE` | Backend QA | `local` trong Lite; đặt `docker` để chọn Docker runner |
+| `LOCAL_QA_TIMEOUT_SEC` | Timeout chung cho static check và pytest local | `45`, tối đa `60` giây |
+| `SANDBOX_ENABLED` | Cho phép QA gọi Docker runner | `false`; chỉ áp dụng khi `SANDBOX_MODE=docker` |
+| `SANDBOX_HOST_WORKSPACE_ROOT` | Workspace path phía Docker daemon | Bắt buộc nếu bật Docker runner |
 | `SANDBOX_TIMEOUT_SEC`, `SANDBOX_MEMORY_MB`, `SANDBOX_CPU_COUNT` | Giới hạn runner | Mặc định 300 giây, 768 MiB, 1 CPU |
 
 ## Kiểm thử
@@ -242,7 +245,7 @@ Push-Location .\applications\platform-core
 Pop-Location
 ```
 
-Telegram bot có dependency/test riêng trong `applications/telegram-bot`. Docker QA dùng image đã build sẵn; khi chạy test, runner không tải/cài dependency từ mạng.
+`run-local.ps1` cài extra nhẹ `[qa]` vào shared virtualenv. Telegram bot có dependency/test riêng trong `applications/telegram-bot`. Docker QA dùng image đã build sẵn; khi chạy test, runner không tải/cài dependency từ mạng.
 
 ## Phạm vi và roadmap
 
@@ -260,8 +263,8 @@ Chưa mở rộng nhiều framework, tự động push/merge/deploy hay tăng ag
 
 - Không commit `.env`, API keys, token hoặc khóa mã hóa. `.env.example` chỉ là template.
 - Lite server bind trên `127.0.0.1`; không expose trực tiếp ra Internet.
-- Không chạy code do model tạo trực tiếp trên host. QA runner chỉ bật theo yêu cầu và có giới hạn CPU/RAM/thời gian; nếu preflight không đạt, kết quả phải là `UNVERIFIED`.
-- Runner được cấu hình không có network, workspace/root filesystem chỉ đọc và giới hạn log. Đây là biện pháp giảm rủi ro, không thay thế đánh giá bảo mật cho môi trường production.
+- Local QA thực thi test code trên host và không phải sandbox; chỉ dùng với workspace đáng tin cậy. Subprocess chỉ nhận biến môi trường allowlist, không truyền API key, và có timeout cứng.
+- Docker QA là tùy chọn cách ly riêng: runner không có network, workspace/root filesystem chỉ đọc, có giới hạn tài nguyên và log. Đây là biện pháp giảm rủi ro, không thay thế đánh giá bảo mật cho môi trường production.
 - Thay secret mẫu và đọc kỹ cấu hình trước khi chạy Compose hoặc bật Docker socket proxy.
 
 ## Tài liệu

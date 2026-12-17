@@ -35,5 +35,11 @@ class SDLCState(TypedDict, total=False):
     # Loop & Output
     loop_count: int
     max_loops: int
+    retry_count: int
+    max_retries: int
+    last_error_hash: str
+    qa_feedback: str
+    qa_retry_allowed: bool
+    retry_stop_reason: str
     escalated: bool
     final_report: str
