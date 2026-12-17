@@ -325,6 +325,21 @@ async def test_capability_api_preview_confirm_overrides_and_delete(
     assert disabled.status_code == 200
     assert disabled.json()["enabled"] is False
 
+    inherit_roles = await test_client.put(
+        f"/api/v1/projects/{project_id}/capabilities/{capability['id']}",
+        headers=headers,
+        json={"enabled": False, "roles": None},
+    )
+    assert inherit_roles.status_code == 200
+    assert inherit_roles.json()["roles"] is None
+    inherited = await test_client.get(
+        "/api/v1/capabilities",
+        headers=headers,
+        params={"project_id": project_id},
+    )
+    assert inherited.json()[0]["roles_override"] is None
+    assert inherited.json()[0]["roles"] == ["ba"]
+
     global_update = await test_client.patch(
         f"/api/v1/capabilities/{capability['id']}",
         headers=headers,
@@ -393,8 +408,8 @@ async def test_task_clarify_resumes_pending_ba_interaction(
     scheduled = []
 
     class ResumeRecorder:
-        def schedule_resume(self, approval_id, decision, notify_user_id):
-            scheduled.append((approval_id, decision, notify_user_id))
+        def schedule_resume(self, approval_id, decision, notify_user_id, *, project_id):
+            scheduled.append((approval_id, decision, notify_user_id, project_id))
 
     monkeypatch.setattr(WorkflowRunner, "get", classmethod(lambda cls: ResumeRecorder()))
     response = await test_client.post(
@@ -405,5 +420,10 @@ async def test_task_clarify_resumes_pending_ba_interaction(
     assert response.status_code == 200
     assert response.json()["status"] == "RESUMING"
     assert scheduled == [
-        (approval_id, {"answers": "Yes, use email and password."}, 42)
+        (
+            approval_id,
+            {"answers": "Yes, use email and password."},
+            42,
+            project_id,
+        )
     ]

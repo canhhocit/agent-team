@@ -1,9 +1,9 @@
 import uuid
 from datetime import datetime
 from decimal import Decimal
-from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.enums import AutonomyMode
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ProjectCreate(BaseModel):
@@ -58,6 +58,7 @@ class TaskOut(BaseModel):
     title: str
     description: str
     status: str
+    failure_reason: str | None = None
     autonomy_mode_override: str | None
     assigned_team: str | None
     retry_count: int

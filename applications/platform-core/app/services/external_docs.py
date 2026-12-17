@@ -3,10 +3,9 @@ import os
 import re
 from typing import Any
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.services.agent_runtime import AgentRuntime
 from app.services.mcp_client import MCPClient, MCPError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 MAX_DOCUMENT_LINKS = 8
 MAX_DOCUMENT_CHARS = 3000
@@ -52,18 +51,33 @@ def _matching_capability(capabilities: list, kind: str):
 
 def _select_read_tool(tools: list[dict], kind: str) -> dict | None:
     terms = ("document", "doc") if kind == "document" else ("spreadsheet", "sheet")
+    read_actions = {"read", "get", "fetch", "export", "list"}
+    write_actions = {
+        "write",
+        "update",
+        "create",
+        "delete",
+        "append",
+        "clear",
+        "batch",
+        "batch_update",
+    }
     candidates = []
     for tool in tools:
         if not isinstance(tool, dict):
             continue
-        annotations = tool.get("annotations") or {}
-        if not annotations.get("readOnlyHint"):
+        name = tool.get("name", "")
+        if not isinstance(name, str):
             continue
-        descriptor = f"{tool.get('name', '')} {tool.get('description', '')}".casefold()
-        if any(term in descriptor for term in terms) and any(
-            action in descriptor
-            for action in ("read", "get", "fetch", "export", "content")
-        ):
+        name_tokens = set(re.findall(r"[a-z]+", name.casefold()))
+        annotations = tool.get("annotations")
+        if isinstance(annotations, dict) and annotations:
+            if annotations.get("readOnlyHint") is not True:
+                continue
+        elif name_tokens & write_actions or not name_tokens & read_actions:
+            continue
+        name_lower = name.casefold()
+        if any(term in name_lower for term in terms):
             candidates.append(tool)
     return candidates[0] if candidates else None
 

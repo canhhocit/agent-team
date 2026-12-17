@@ -2,8 +2,15 @@ import asyncio
 import uuid
 from types import SimpleNamespace
 
+import pytest
+from app.db.base import Base
+from app.models.enums import TaskStatus, WorkflowStatus
+from app.models.tables import Project, Task, WorkflowRun
 from app.services.workflow_runner import WorkflowRunner, _WorkflowJob
-from app.workflow.teams import _run_parallel_dev_agents
+from app.workflow import teams
+from app.workflow.teams import _run_parallel_dev_agents, _validate_disjoint_dev_outputs
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
 class FakeAgentSession:
@@ -67,14 +74,10 @@ async def test_backend_and_frontend_dev_agents_run_in_parallel_with_separate_ses
 async def test_workflow_workers_run_different_projects_concurrently(monkeypatch):
     runner = WorkflowRunner()
     runner.settings.max_concurrent_tasks = 2
-    project_by_job = {}
     both_started = asyncio.Event()
     release = asyncio.Event()
     active = 0
     max_active = 0
-
-    async def resolve_project(job):
-        return project_by_job[job.item_id]
 
     async def run_start(task_id, notify_user_id):
         nonlocal active, max_active
@@ -85,16 +88,14 @@ async def test_workflow_workers_run_different_projects_concurrently(monkeypatch)
         await release.wait()
         active -= 1
 
-    monkeypatch.setattr(runner, "_resolve_job_project", resolve_project)
     monkeypatch.setattr(runner, "_run_start", run_start)
     task_a, task_b = uuid.uuid4(), uuid.uuid4()
-    project_by_job.update({task_a: "project-a", task_b: "project-b"})
     runner._start_workers()
-    runner._schedule(_WorkflowJob("start", task_a, 1))
-    runner._schedule(_WorkflowJob("start", task_b, 1))
+    runner._schedule(_WorkflowJob("start", task_a, "project-a", 1))
+    runner._schedule(_WorkflowJob("start", task_b, "project-b", 1))
     await asyncio.wait_for(both_started.wait(), timeout=1)
     release.set()
-    await asyncio.wait_for(runner._task_queue.join(), timeout=1)
+    await asyncio.wait_for(runner._ready_projects.join(), timeout=1)
     await runner.shutdown()
 
     assert max_active == 2
@@ -103,15 +104,11 @@ async def test_workflow_workers_run_different_projects_concurrently(monkeypatch)
 async def test_workflow_workers_serialize_same_project(monkeypatch):
     runner = WorkflowRunner()
     runner.settings.max_concurrent_tasks = 2
-    project_by_job = {}
     first_started = asyncio.Event()
     release_first = asyncio.Event()
     active = 0
     max_active = 0
     calls = 0
-
-    async def resolve_project(job):
-        return project_by_job[job.item_id]
 
     async def run_start(task_id, notify_user_id):
         nonlocal active, max_active, calls
@@ -123,19 +120,140 @@ async def test_workflow_workers_serialize_same_project(monkeypatch):
             await release_first.wait()
         active -= 1
 
-    monkeypatch.setattr(runner, "_resolve_job_project", resolve_project)
     monkeypatch.setattr(runner, "_run_start", run_start)
     task_a, task_b = uuid.uuid4(), uuid.uuid4()
-    project_by_job.update({task_a: "same-project", task_b: "same-project"})
     runner._start_workers()
-    runner._schedule(_WorkflowJob("start", task_a, 1))
+    runner._schedule(_WorkflowJob("start", task_a, "same-project", 1))
     await asyncio.wait_for(first_started.wait(), timeout=1)
-    runner._schedule(_WorkflowJob("start", task_b, 1))
+    runner._schedule(_WorkflowJob("start", task_b, "same-project", 1))
     await asyncio.sleep(0.05)
     assert calls == 1
     release_first.set()
-    await asyncio.wait_for(runner._task_queue.join(), timeout=1)
+    await asyncio.wait_for(runner._ready_projects.join(), timeout=1)
     await runner.shutdown()
 
     assert calls == 2
     assert max_active == 1
+
+
+async def test_project_queues_preserve_fifo_and_run_projects_in_parallel():
+    runner = WorkflowRunner()
+    runner.settings.max_concurrent_tasks = 2
+    work = {
+        **{uuid.uuid4(): "project-a" for _ in range(12)},
+        **{uuid.uuid4(): "project-b" for _ in range(4)},
+        **{uuid.uuid4(): "project-c" for _ in range(4)},
+    }
+    expected_a = [task_id for task_id, project_id in work.items() if project_id == "project-a"]
+    calls = {"project-a": [], "project-b": [], "project-c": []}
+    active = 0
+    max_active = 0
+
+    async def run_start(task_id, notify_user_id):
+        nonlocal active, max_active
+        project_id = work[task_id]
+        active += 1
+        max_active = max(max_active, active)
+        calls[project_id].append(task_id)
+        await asyncio.sleep(0.003)
+        active -= 1
+
+    runner._run_start = run_start
+    for task_id, project_id in work.items():
+        runner._schedule(_WorkflowJob("start", task_id, project_id, 1))
+    runner._start_workers()
+    await asyncio.wait_for(runner._ready_projects.join(), timeout=2)
+    await runner.shutdown()
+
+    assert calls["project-a"] == expected_a
+    assert max_active == 2
+    assert sum(map(len, calls.values())) == len(work)
+
+
+def test_parallel_dev_outputs_reject_overlapping_patch_paths():
+    backend_patch = teams.SearchReplacePatch("app/service.py", "old", "backend")
+    frontend_patch = teams.SearchReplacePatch("app\\service.py", "old", "frontend")
+
+    with pytest.raises(ValueError, match="overlapping files"):
+        _validate_disjoint_dev_outputs(
+            {},
+            [backend_patch],
+            {},
+            [frontend_patch],
+        )
+
+
+@pytest.fixture
+async def workflow_db(tmp_path, monkeypatch):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'workflow.db'}")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    monkeypatch.setattr("app.services.workflow_runner.AsyncSessionLocal", factory)
+    yield factory
+    await engine.dispose()
+
+
+async def test_shutdown_marks_active_and_queued_tasks_cancelled(workflow_db):
+    async with workflow_db() as db:
+        project = Project(
+            code="shutdown-project",
+            name="Shutdown project",
+            workspace_path="unused",
+        )
+        db.add(project)
+        await db.flush()
+        tasks = [
+            Task(
+                project_id=project.id,
+                title=f"Task {index}",
+                description="test",
+                status=TaskStatus.QUEUED.value,
+            )
+            for index in range(2)
+        ]
+        db.add_all(tasks)
+        await db.flush()
+        workflows = [
+            WorkflowRun(
+                task_id=task.id,
+                thread_id=f"shutdown-{index}",
+                status=WorkflowStatus.WF_RUNNING.value,
+            )
+            for index, task in enumerate(tasks)
+        ]
+        db.add_all(workflows)
+        await db.commit()
+        task_ids = [task.id for task in tasks]
+        project_id = str(project.id)
+
+    runner = WorkflowRunner()
+    first_started = asyncio.Event()
+    keep_running = asyncio.Event()
+
+    async def run_start(task_id, notify_user_id):
+        first_started.set()
+        await keep_running.wait()
+
+    runner._run_start = run_start
+    runner._start_workers()
+    for task_id in task_ids:
+        runner._schedule(_WorkflowJob("start", task_id, project_id, 1))
+    await asyncio.wait_for(first_started.wait(), timeout=1)
+    await runner.shutdown()
+
+    async with workflow_db() as db:
+        updated_tasks = [
+            await db.get(Task, task_id)
+            for task_id in task_ids
+        ]
+        updated_workflows = list(
+            await db.scalars(select(WorkflowRun).order_by(WorkflowRun.thread_id))
+        )
+    assert all(task.status == TaskStatus.CANCELLED.value for task in updated_tasks)
+    assert all(
+        task.failure_reason
+        == "Workflow cancelled because the server is shutting down."
+        for task in updated_tasks
+    )
+    assert all(workflow.status == WorkflowStatus.WF_FAILED.value for workflow in updated_workflows)

@@ -1,9 +1,5 @@
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.db.session import get_db
 from app.models.tables import Capability, Project, ProjectCapabilityOverride
 from app.schemas.capability import (
@@ -13,6 +9,9 @@ from app.schemas.capability import (
     ProjectCapabilityOverrideRequest,
 )
 from app.services.capability_service import CapabilityInstallError, CapabilityService
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/capabilities", tags=["capabilities"])
 project_router = APIRouter(prefix="/projects", tags=["project-capabilities"])
@@ -24,6 +23,7 @@ def _serialize(
     *,
     enabled: bool | None = None,
     roles: list[str] | None = None,
+    roles_override: list[str] | None = None,
 ) -> dict:
     config = dict(capability.config_json or {})
     if "args" in config:
@@ -42,6 +42,7 @@ def _serialize(
         "installed_at": capability.installed_at.isoformat() if capability.installed_at else None,
         "enabled": capability.global_enabled if enabled is None else enabled,
         "roles": capability.default_roles_json if roles is None else roles,
+        "roles_override": roles_override,
     }
 
 
@@ -59,8 +60,21 @@ async def list_capabilities(
         )
     except CapabilityInstallError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    overrides: dict[uuid.UUID, list[str] | None] = {}
+    if project_id:
+        rows = await db.scalars(
+            select(ProjectCapabilityOverride).where(
+                ProjectCapabilityOverride.project_id == project_id
+            )
+        )
+        overrides = {row.capability_id: row.roles_json for row in rows}
     return [
-        _serialize(capability, enabled=enabled, roles=roles)
+        _serialize(
+            capability,
+            enabled=enabled,
+            roles=roles,
+            roles_override=overrides.get(capability.id),
+        )
         for capability, enabled, roles in capabilities
     ]
 

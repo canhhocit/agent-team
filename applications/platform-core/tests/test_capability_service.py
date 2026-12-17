@@ -4,13 +4,15 @@ from pathlib import Path
 
 import httpx
 import pytest
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-
 from app.db.base import Base
 from app.models.tables import Capability, Project
-from app.services.capability_service import CapabilityService
-from app.services.mcp_client import MCPApprovalRequired, MCPClient
+from app.services.capability_service import (
+    CapabilityInstallError,
+    CapabilityService,
+)
+from app.services.mcp_client import MCPApprovalRequired, MCPClient, MCPError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
 @pytest.fixture
@@ -175,3 +177,158 @@ async def test_mcp_stdio_server_closes_after_tool_call_and_guards_side_effects(t
             await client.call_tool("write", {}, autonomy_mode="B")
 
     assert marker.read_text(encoding="utf-8") == "closed"
+
+
+@pytest.mark.parametrize("command", ["cmd.exe", "powershell", "bash", "zsh", "run.cmd"])
+def test_mcp_preview_rejects_shell_commands_and_empty_slugs(command):
+    config = {
+        "name": "Local Reader",
+        "slug": "safe-name",
+        "transport": "stdio",
+        "command": command,
+        "args": [],
+    }
+    with pytest.raises(CapabilityInstallError, match="approved runners|batch"):
+        CapabilityService._parse_mcp_json(
+            "https://example.test/config.json",
+            json.dumps(config),
+        )
+
+    config.update(command="python", name="!!!", slug="")
+    with pytest.raises(CapabilityInstallError, match="valid slug"):
+        CapabilityService._parse_mcp_json(
+            "https://example.test/config.json",
+            json.dumps(config),
+        )
+
+
+@pytest.mark.parametrize("command", ["cmd.exe", "bash", "powershell.exe"])
+async def test_mcp_client_rejects_shell_commands_before_spawn(command):
+    client = MCPClient(
+        {"transport": "stdio", "command": command, "args": []},
+        environment={},
+    )
+    with pytest.raises(MCPError, match="approved runners"):
+        await client._start_stdio()
+    assert client._process is None
+
+
+async def test_mcp_sse_rejects_private_message_endpoint():
+    client = MCPClient(
+        {"transport": "sse", "url": "https://example.test/events"},
+        transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+    )
+
+    async def endpoint_lines():
+        yield "data: http://127.0.0.1/private"
+
+    client._sse_iterator = endpoint_lines().__aiter__()
+    with pytest.raises(MCPError, match="HTTPS|private"):
+        await client._read_sse_endpoint()
+
+
+async def test_mcp_http_rejects_private_initial_endpoint():
+    client = MCPClient(
+        {"transport": "streamable_http", "url": "https://127.0.0.1/mcp"},
+        transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+    )
+    with pytest.raises(MCPError, match="private"):
+        await client._start_http("streamable_http")
+    assert client._http is None
+
+
+async def test_stdio_request_uses_one_deadline_for_notification_spam():
+    class SpamReader:
+        async def readline(self):
+            return b'{"jsonrpc":"2.0","method":"notifications/progress","params":{}}\n'
+
+    class FakeStdin:
+        def write(self, payload):
+            return None
+
+        async def drain(self):
+            return None
+
+        def is_closing(self):
+            return False
+
+        def close(self):
+            return None
+
+    class FakeProcess:
+        stdin = FakeStdin()
+        stdout = SpamReader()
+
+    client = MCPClient(
+        {"transport": "stdio", "command": "python", "args": []},
+        timeout_seconds=0.02,
+        environment={},
+    )
+    client._process = FakeProcess()
+    with pytest.raises(TimeoutError, match="timed out"):
+        await client._stdio_request(
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}}
+        )
+
+
+async def test_mcp_close_reaps_stdio_even_if_sse_and_http_close_fail(monkeypatch):
+    class BrokenSSEContext:
+        async def __aexit__(self, *args):
+            raise RuntimeError("SSE close failed")
+
+    class BrokenHTTP:
+        async def aclose(self):
+            raise RuntimeError("HTTP close failed")
+
+    process = object()
+    reaped = []
+    client = MCPClient({"transport": "sse"})
+    client._sse_context = BrokenSSEContext()
+    client._http = BrokenHTTP()
+    client._process = process
+
+    async def close_process(candidate):
+        reaped.append(candidate)
+
+    monkeypatch.setattr(client, "_close_stdio_process", close_process)
+    await client.close()
+
+    assert reaped == [process]
+    assert client._process is None
+
+
+async def test_skill_context_matches_vietnamese_keywords(capability_db, tmp_path):
+    project = Project(
+        code="vietnamese-project",
+        name="Vietnamese project",
+        workspace_path=str(tmp_path / "workspace"),
+    )
+    capability_db.add(project)
+    await capability_db.commit()
+    content = (
+        "---\n"
+        "name: Hướng dẫn xử lý lỗi\n"
+        "description: Hỗ trợ sửa lỗi tiếng Việt\n"
+        "roles: [dev]\n"
+        "---\n"
+        "Ưu tiên xử lý lỗi theo log và bổ sung kiểm thử.\n"
+    ).encode()
+    service = CapabilityService(root=tmp_path, transport=_mock_transport(content))
+    preview = await service.preview_install(
+        "https://example.test/skills/vietnamese/SKILL.md"
+    )
+    await service.confirm_install(
+        capability_db,
+        preview_token=preview["preview_token"],
+        roles=["dev"],
+        global_enabled=True,
+    )
+
+    context = await service.resolve_skill_context(
+        capability_db,
+        project_id=str(project.id),
+        role="dev",
+        task_context="Hãy sửa lỗi tiếng Việt.",
+    )
+    assert "Ưu tiên xử lý lỗi" in context
+    assert "Hướng dẫn xử lý lỗi" in context

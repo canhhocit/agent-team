@@ -4,10 +4,16 @@ import os
 import shutil
 from pathlib import Path
 from typing import Any, Self
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 import httpx
 import structlog
+from app.services.mcp_security import validate_stdio_command
+from app.services.url_security import (
+    PublicURLValidationError,
+    assert_public_host,
+    validate_public_https_url,
+)
 
 MAX_MCP_MESSAGE_BYTES = 512 * 1024
 logger = structlog.get_logger(__name__)
@@ -117,33 +123,65 @@ class MCPClient:
         )
 
     async def close(self) -> None:
-        if self._sse_context is not None:
+        cancelled = False
+        sse_context, self._sse_context = self._sse_context, None
+        self._sse_response = None
+        self._sse_iterator = None
+        self._sse_data_lines.clear()
+        self._message_url = None
+        self._session_id = None
+        try:
+            if sse_context is not None:
+                await sse_context.__aexit__(None, None, None)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception as exc:
+            logger.warning("mcp_sse_close_failed", error=str(exc))
+        finally:
+            http, self._http = self._http, None
             try:
-                await self._sse_context.__aexit__(None, None, None)
-            except (httpx.HTTPError, RuntimeError) as exc:
-                logger.warning("mcp_sse_close_failed", error=str(exc))
-            self._sse_context = None
-            self._sse_response = None
-            self._sse_iterator = None
-        if self._http is not None:
-            try:
-                await self._http.aclose()
-            except httpx.HTTPError as exc:
+                if http is not None:
+                    await http.aclose()
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception as exc:
                 logger.warning("mcp_http_close_failed", error=str(exc))
-            self._http = None
-        process, self._process = self._process, None
-        if process is not None:
-            if process.stdin and not process.stdin.is_closing():
+            finally:
+                process, self._process = self._process, None
+                if process is not None:
+                    process_cleanup = asyncio.create_task(
+                        self._close_stdio_process(process)
+                    )
+                    try:
+                        await asyncio.shield(process_cleanup)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                        await process_cleanup
+        if cancelled:
+            raise asyncio.CancelledError
+
+    @staticmethod
+    async def _close_stdio_process(process: asyncio.subprocess.Process) -> None:
+        if process.stdin and not process.stdin.is_closing():
+            try:
                 process.stdin.close()
+            except OSError:
+                pass
+        try:
+            await asyncio.wait_for(process.wait(), timeout=0.5)
+        except TimeoutError:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                return
             try:
                 await asyncio.wait_for(process.wait(), timeout=0.5)
             except TimeoutError:
-                process.terminate()
                 try:
-                    await asyncio.wait_for(process.wait(), timeout=0.5)
-                except TimeoutError:
                     process.kill()
-                    await process.wait()
+                except ProcessLookupError:
+                    return
+                await process.wait()
 
     async def _start_stdio(self) -> None:
         command = self.config.get("command")
@@ -151,6 +189,10 @@ class MCPClient:
         env_keys = self.config.get("env_keys", [])
         if not isinstance(command, str) or not command or not isinstance(args, list):
             raise MCPError("Invalid stdio MCP configuration.")
+        try:
+            command = validate_stdio_command(command)
+        except ValueError as exc:
+            raise MCPError(str(exc)) from exc
         executable = shutil.which(command)
         if executable is None and Path(command).is_file():
             executable = str(Path(command).resolve())
@@ -177,9 +219,8 @@ class MCPClient:
 
     async def _start_http(self, transport: str) -> None:
         url = self.config.get("url")
-        parsed = urlparse(url or "")
-        if parsed.scheme != "https" or not parsed.hostname:
-            raise MCPError("Remote MCP endpoints must use HTTPS.")
+        url = await self._validate_remote_url(url)
+        self.config["url"] = url
         self._http = httpx.AsyncClient(
             timeout=self.timeout_seconds,
             transport=self.transport,
@@ -194,8 +235,9 @@ class MCPClient:
                 headers={"Accept": "text/event-stream"},
             )
             self._sse_response = await self._sse_context.__aenter__()
-            if self._sse_response.status_code >= 300:
-                raise MCPError(f"MCP SSE endpoint returned HTTP {self._sse_response.status_code}.")
+            status_code = getattr(self._sse_response, "status_code", None)
+            if not isinstance(status_code, int) or status_code >= 300:
+                raise MCPError(f"MCP SSE endpoint returned HTTP {status_code or 'unknown'}.")
             self._sse_iterator = self._sse_response.aiter_lines().__aiter__()
             self._message_url = await self._read_sse_endpoint()
 
@@ -215,7 +257,14 @@ class MCPClient:
         elif self.config["transport"] == "streamable_http":
             await self._post_http(message, expect_response=False)
         else:
-            await self._http.post(self._message_url, json=message)
+            if self._http is None or not self._message_url:
+                raise MCPError("MCP SSE channel is not open.")
+            message_url = await self._validate_remote_url(self._message_url)
+            response = await self._http.post(message_url, json=message)
+            status_code = getattr(response, "status_code", None)
+            if not isinstance(status_code, int) or status_code >= 300:
+                code = status_code if status_code is not None else "unknown"
+                raise MCPError(f"MCP SSE message endpoint returned HTTP {code}.")
 
     async def _stdio_send(self, message: dict) -> None:
         if not self._process or not self._process.stdin:
@@ -225,13 +274,19 @@ class MCPClient:
         await asyncio.wait_for(self._process.stdin.drain(), timeout=self.timeout_seconds)
 
     async def _stdio_request(self, message: dict) -> dict:
-        await self._stdio_send(message)
+        deadline = asyncio.get_running_loop().time() + self.timeout_seconds
+        remaining = self._remaining(deadline)
+        await asyncio.wait_for(
+            self._stdio_send(message),
+            timeout=remaining,
+        )
         if not self._process or not self._process.stdout:
             raise MCPError("MCP stdio process is not running.")
         while True:
+            remaining = self._remaining(deadline)
             line = await asyncio.wait_for(
                 self._process.stdout.readline(),
-                timeout=self.timeout_seconds,
+                timeout=remaining,
             )
             if not line:
                 raise MCPError("MCP stdio server exited before replying.")
@@ -265,9 +320,12 @@ class MCPClient:
     async def _sse_request(self, message: dict) -> dict:
         if not self._http or not self._message_url or not self._sse_response:
             raise MCPError("MCP SSE channel is not open.")
-        response = await self._http.post(self._message_url, json=message)
-        if response.status_code >= 300:
-            raise MCPError(f"MCP SSE message endpoint returned HTTP {response.status_code}.")
+        message_url = await self._validate_remote_url(self._message_url)
+        response = await self._http.post(message_url, json=message)
+        status_code = getattr(response, "status_code", None)
+        if not isinstance(status_code, int) or status_code >= 300:
+            code = status_code if status_code is not None else "unknown"
+            raise MCPError(f"MCP SSE message endpoint returned HTTP {code}.")
         if message.get("id") is None:
             return {}
         return await self._read_sse_response(message["id"])
@@ -283,7 +341,9 @@ class MCPClient:
             if line.startswith("data:"):
                 endpoint = line[5:].strip()
                 if endpoint:
-                    return urljoin(self.config["url"], endpoint)
+                    return await self._validate_remote_url(
+                        urljoin(self.config["url"], endpoint)
+                    )
 
     async def _read_sse_response(self, request_id: int) -> dict:
         if self._sse_iterator is None:
@@ -333,3 +393,22 @@ class MCPClient:
         if not isinstance(result, dict):
             raise MCPError("MCP response result must be an object.")
         return result
+
+    async def _validate_remote_url(self, value: str | None) -> str:
+        try:
+            checked_url = validate_public_https_url(value)
+            await assert_public_host(
+                checked_url,
+                transport=self.transport,
+                timeout_seconds=min(self.timeout_seconds, 10),
+            )
+        except PublicURLValidationError as exc:
+            raise MCPError(str(exc)) from exc
+        return checked_url
+
+    @staticmethod
+    def _remaining(deadline: float) -> float:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError("MCP stdio response timed out.")
+        return remaining

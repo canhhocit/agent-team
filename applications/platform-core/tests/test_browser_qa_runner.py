@@ -1,9 +1,10 @@
+import asyncio
 from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
-
 from app.core.config import Settings
+from app.services import browser_qa_runner as browser_module
 from app.services.browser_qa_runner import BrowserQARunner
 
 TOOLS = [
@@ -30,8 +31,10 @@ class FakeCapabilityResolver:
 class FakeClient:
     instances: ClassVar[list] = []
     responses: ClassVar[dict] = {}
+    tools: ClassVar[list] = TOOLS
     fail_list_tools = False
     fail_tool_name: str | None = None
+    hang_on_close = False
 
     def __init__(self, config, **kwargs):
         self.config = config
@@ -49,10 +52,12 @@ class FakeClient:
     async def list_tools(self):
         if self.fail_list_tools:
             raise RuntimeError("MCP protocol failure")
-        return TOOLS
+        return self.tools
 
     async def call_tool(self, name, arguments, **kwargs):
         self.calls.append((name, arguments, kwargs))
+        if name == "browser_close" and self.hang_on_close:
+            await asyncio.Event().wait()
         if name == self.fail_tool_name:
             raise RuntimeError("Browser action failed")
         return self.responses.get(name, {})
@@ -184,6 +189,74 @@ async def test_browser_qa_closes_mcp_even_when_tool_discovery_raises(monkeypatch
     finally:
         FakeClient.fail_list_tools = False
         FakeClient.responses = {}
+
+
+async def test_browser_qa_accepts_missing_page_error_tool():
+    FakeClient.instances = []
+    FakeClient.tools = [tool for tool in TOOLS if tool["name"] != "browser_page_errors"]
+    FakeClient.responses = {
+        "browser_snapshot": {"content": [{"type": "text", "text": "page content"}]},
+    }
+    try:
+        result = await _runner().run(
+            object(),
+            SimpleNamespace(capabilities=FakeCapabilityResolver(_capability())),
+            project_id="project-id",
+            autonomy_mode="A",
+        )
+        assert result["status"] == "PASS"
+        assert result["page_errors"] == []
+        assert not any(name == "browser_page_errors" for name, _, _ in FakeClient.instances[-1].calls)
+    finally:
+        FakeClient.tools = TOOLS
+        FakeClient.responses = {}
+
+
+async def test_browser_qa_cleanup_tool_has_short_independent_timeout(monkeypatch):
+    FakeClient.instances = []
+    FakeClient.hang_on_close = True
+    FakeClient.responses = {
+        "browser_snapshot": {"content": [{"type": "text", "text": "page content"}]},
+    }
+    monkeypatch.setattr(browser_module, "BROWSER_QA_CLEANUP_TIMEOUT_SEC", 0.01)
+    try:
+        result = await asyncio.wait_for(
+            _runner().run(
+                object(),
+                SimpleNamespace(capabilities=FakeCapabilityResolver(_capability())),
+                project_id="project-id",
+                autonomy_mode="A",
+            ),
+            timeout=0.5,
+        )
+        assert result["status"] == "PASS"
+        assert FakeClient.instances[-1].closed is True
+    finally:
+        FakeClient.hang_on_close = False
+        FakeClient.responses = {}
+
+
+@pytest.mark.parametrize(
+    ("channel", "binary"),
+    [
+        ("chrome", "google-chrome"),
+        ("chrome", "chromium"),
+        ("msedge", "microsoft-edge"),
+    ],
+)
+def test_browser_installed_finds_linux_executable_names(
+    monkeypatch,
+    channel,
+    binary,
+):
+    monkeypatch.setattr(browser_module.sys, "platform", "linux")
+    monkeypatch.setattr(browser_module.os, "environ", {})
+    monkeypatch.setattr(
+        browser_module.shutil,
+        "which",
+        lambda candidate: candidate if candidate == binary else None,
+    )
+    assert browser_module._browser_installed(channel) is True
 
 
 async def test_browser_qa_cleanup_after_runtime_exception(monkeypatch):

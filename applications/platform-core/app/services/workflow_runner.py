@@ -1,15 +1,12 @@
 import asyncio
 import json
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import structlog
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.types import Command
-from sqlalchemy import select
-
 from app.core.config import get_settings
 from app.db.session import AsyncSessionLocal
 from app.models.enums import ApprovalStatus, TaskStatus, WorkflowStatus
@@ -20,6 +17,9 @@ from app.services.audit import record_audit_log
 from app.services.event_bus import get_event_bus
 from app.workflow.graph import build_sdlc_graph
 from app.workflow.teams import classify_task_complexity
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command
+from sqlalchemy import select
 
 logger = structlog.get_logger(__name__)
 EVENT_CHANNEL = "aiteam:events"
@@ -29,6 +29,7 @@ EVENT_CHANNEL = "aiteam:events"
 class _WorkflowJob:
     kind: str
     item_id: uuid.UUID
+    project_id: str
     notify_user_id: int | None
     decision: Any = None
 
@@ -45,12 +46,12 @@ class WorkflowRunner:
         self.redis: Any | None = None
         self.runtime = AgentRuntime(event_publisher=self._publish)
         self.graph = None
-        self._task_queue: asyncio.Queue[_WorkflowJob] = asyncio.Queue(
-            maxsize=max(4, self.settings.max_concurrent_tasks * 4)
-        )
+        self._ready_projects: asyncio.Queue[str] = asyncio.Queue()
+        self._project_queues: dict[str, deque[_WorkflowJob]] = {}
+        self._ready_project_ids: set[str] = set()
+        self._active_jobs: dict[str, _WorkflowJob] = {}
         self._workers: list[asyncio.Task] = []
-        self._producer_tasks: set[asyncio.Task] = set()
-        self._project_locks: dict[str, asyncio.Lock] = {}
+        self._shutting_down = False
 
     @classmethod
     def get(cls) -> "WorkflowRunner":
@@ -94,20 +95,26 @@ class WorkflowRunner:
         self._start_workers()
 
     async def shutdown(self) -> None:
-        for task in tuple(self._producer_tasks):
-            task.cancel()
-        if self._producer_tasks:
-            await asyncio.gather(*self._producer_tasks, return_exceptions=True)
-        self._producer_tasks.clear()
+        self._shutting_down = True
         for worker in self._workers:
             worker.cancel()
         if self._workers:
             await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
-        while not self._task_queue.empty():
-            self._task_queue.get_nowait()
-            self._task_queue.task_done()
-        self._project_locks.clear()
+
+        queued_jobs = [
+            job
+            for jobs in self._project_queues.values()
+            for job in jobs
+        ]
+        self._project_queues.clear()
+        self._ready_project_ids.clear()
+        while not self._ready_projects.empty():
+            self._ready_projects.get_nowait()
+            self._ready_projects.task_done()
+        for job in queued_jobs:
+            await self._mark_shutdown_job(job)
+
         if self._checkpointer_cm is not None:
             await self._checkpointer_cm.__aexit__(None, None, None)
             self._checkpointer_cm = None
@@ -118,58 +125,71 @@ class WorkflowRunner:
     def _start_workers(self) -> None:
         if self._workers:
             return
+        self._shutting_down = False
         self._workers = [
             asyncio.create_task(self._worker(), name=f"workflow-worker-{index + 1}")
             for index in range(self.settings.max_concurrent_tasks)
         ]
 
     def _schedule(self, job: _WorkflowJob) -> None:
-        producer = asyncio.create_task(self._task_queue.put(job))
-        self._producer_tasks.add(producer)
-        producer.add_done_callback(self._producer_tasks.discard)
+        if self._shutting_down:
+            raise RuntimeError("Cannot schedule workflow work while the server is shutting down.")
+        if not job.project_id:
+            raise ValueError("Workflow jobs require a project ID.")
+        jobs = self._project_queues.setdefault(job.project_id, deque())
+        jobs.append(job)
+        self._queue_project_if_ready(job.project_id)
+
+    def _queue_project_if_ready(self, project_id: str) -> None:
+        if (
+            self._shutting_down
+            or project_id in self._active_jobs
+            or project_id in self._ready_project_ids
+        ):
+            return
+        if self._project_queues.get(project_id):
+            self._ready_project_ids.add(project_id)
+            self._ready_projects.put_nowait(project_id)
 
     async def _worker(self) -> None:
         while True:
-            job = await self._task_queue.get()
+            project_id = await self._ready_projects.get()
+            self._ready_project_ids.discard(project_id)
+            jobs = self._project_queues.get(project_id)
+            job = jobs.popleft() if jobs else None
             try:
-                project_key = await self._resolve_job_project(job)
-                project_lock = self._project_locks.setdefault(
-                    project_key,
-                    asyncio.Lock(),
-                )
-                if project_lock.locked():
-                    await self._task_queue.put(job)
-                    await asyncio.sleep(0.01)
+                if job is None:
                     continue
-                async with project_lock:
-                    if job.kind == "start":
-                        await self._run_start(job.item_id, job.notify_user_id)
-                    else:
-                        await self._run_resume(
-                            job.item_id,
-                            job.decision,
-                            job.notify_user_id or 0,
-                        )
+                self._active_jobs[project_id] = job
+                if job.kind == "start":
+                    await self._run_start(job.item_id, job.notify_user_id)
+                else:
+                    await self._run_resume(
+                        job.item_id,
+                        job.decision,
+                        job.notify_user_id or 0,
+                    )
             except asyncio.CancelledError:
+                if job is not None:
+                    shutdown_task = asyncio.create_task(self._mark_shutdown_job(job))
+                    try:
+                        await asyncio.shield(shutdown_task)
+                    except asyncio.CancelledError:
+                        await shutdown_task
                 raise
             except Exception:
                 logger.exception(
                     "workflow_worker_job_failed",
-                    job_kind=job.kind,
-                    job_id=str(job.item_id),
+                    job_kind=job.kind if job else "unknown",
+                    job_id=str(job.item_id) if job else "unknown",
                 )
             finally:
-                self._task_queue.task_done()
-
-    async def _resolve_job_project(self, job: _WorkflowJob) -> str:
-        async with AsyncSessionLocal() as db:
-            if job.kind == "start":
-                task = await db.scalar(select(Task).where(Task.id == job.item_id))
-                return str(task.project_id) if task else f"missing:{job.item_id}"
-            approval = await db.scalar(
-                select(ApprovalRequest).where(ApprovalRequest.id == job.item_id)
-            )
-            return str(approval.project_id) if approval else f"missing:{job.item_id}"
+                self._active_jobs.pop(project_id, None)
+                if jobs is not None and not jobs:
+                    self._project_queues.pop(project_id, None)
+                elif not self._shutting_down:
+                    self._queue_project_if_ready(project_id)
+                self._ready_projects.task_done()
 
     async def _discard_lite_checkpoint(self, thread_id: str) -> None:
         if isinstance(self.checkpointer, MemorySaver):
@@ -184,18 +204,82 @@ class WorkflowRunner:
         except Exception as exc:
             logger.warning("redis_publish_failed", error=str(exc))
 
-    def schedule_start(self, task_id: uuid.UUID, notify_user_id: int | None) -> None:
-        self._schedule(_WorkflowJob("start", task_id, notify_user_id))
+    def schedule_start(
+        self,
+        task_id: uuid.UUID,
+        notify_user_id: int | None,
+        *,
+        project_id: str,
+    ) -> None:
+        self._schedule(
+            _WorkflowJob("start", task_id, project_id, notify_user_id)
+        )
 
-    def schedule_resume(self, approval_id: uuid.UUID, decision: Any, notify_user_id: int) -> None:
+    def schedule_resume(
+        self,
+        approval_id: uuid.UUID,
+        decision: Any,
+        notify_user_id: int,
+        *,
+        project_id: str,
+    ) -> None:
         self._schedule(
             _WorkflowJob(
                 "resume",
                 approval_id,
+                project_id,
                 notify_user_id,
                 decision,
             )
         )
+
+    async def _mark_shutdown_job(self, job: _WorkflowJob) -> None:
+        reason = "Workflow cancelled because the server is shutting down."
+        async with AsyncSessionLocal() as db:
+            if job.kind == "start":
+                task = await db.get(Task, job.item_id)
+                workflow = await db.scalar(
+                    select(WorkflowRun)
+                    .where(WorkflowRun.task_id == job.item_id)
+                    .order_by(WorkflowRun.started_at.desc())
+                )
+            else:
+                approval = await db.get(ApprovalRequest, job.item_id)
+                task = await db.get(Task, approval.task_id) if approval else None
+                workflow = (
+                    await db.get(WorkflowRun, approval.workflow_run_id)
+                    if approval
+                    else None
+                )
+            if task is None:
+                return
+            if task.status in {
+                TaskStatus.COMPLETED.value,
+                TaskStatus.FAILED.value,
+                TaskStatus.CANCELLED.value,
+                TaskStatus.ESCALATED.value,
+            }:
+                return
+            task.status = TaskStatus.CANCELLED.value
+            task.failure_reason = reason
+            if workflow is not None:
+                workflow.status = WorkflowStatus.WF_FAILED.value
+                workflow.current_node = "SERVER_SHUTDOWN"
+            await db.commit()
+        try:
+            await self._publish(
+                {
+                    "type": "TASK_FAILED",
+                    "task_id": str(task.id),
+                    "status": TaskStatus.CANCELLED.value,
+                    "error": reason,
+                }
+            )
+        except Exception:
+            logger.exception(
+                "workflow_shutdown_event_publish_failed",
+                task_id=str(job.item_id),
+            )
 
     async def _run_start(self, task_id: uuid.UUID, notify_user_id: int | None) -> None:
         if self.graph is None:
@@ -209,6 +293,7 @@ class WorkflowRunner:
             if not project:
                 return
 
+            task.failure_reason = None
             thread_id = f"task-{task.id}"
             wf = WorkflowRun(
                 task_id=task.id,
@@ -239,6 +324,7 @@ class WorkflowRunner:
                 "external_docs_context": "",
                 "clarification_questions": [],
                 "clarification_answers": None,
+                "clarification_history": [],
                 "clarification_round": 0,
                 "max_clarification_rounds": 2,
             }
@@ -275,6 +361,7 @@ class WorkflowRunner:
             task = await db.scalar(select(Task).where(Task.id == req.task_id))
             if not wf or not project or not task:
                 return
+            task.failure_reason = None
             task.status = TaskStatus.RUNNING.value
             wf.status = WorkflowStatus.WF_RUNNING.value
             await db.commit()
@@ -398,6 +485,7 @@ class WorkflowRunner:
             wf = await db.scalar(select(WorkflowRun).where(WorkflowRun.id == wf_id))
             if task:
                 task.status = TaskStatus.FAILED.value
+                task.failure_reason = error[:2000]
             if wf:
                 wf.status = WorkflowStatus.WF_FAILED.value
             await db.commit()

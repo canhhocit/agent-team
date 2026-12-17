@@ -4,34 +4,55 @@ import json
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
+import structlog
 from app.core.config import Settings, get_settings
 from app.services.agent_runtime import AgentRuntime
 from app.services.mcp_client import MCPClient, MCPError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 BROWSER_QA_SEMAPHORE = asyncio.Semaphore(1)
+BROWSER_QA_CLEANUP_TIMEOUT_SEC = 5
+logger = structlog.get_logger(__name__)
 
 
 def _browser_installed(channel: str) -> bool:
-    executable = "chrome" if channel == "chrome" else "msedge"
-    if shutil.which(executable) or shutil.which(f"{executable}.exe"):
+    executables = (
+        ("chrome", "chrome.exe", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
+        if channel == "chrome"
+        else ("msedge", "msedge.exe", "microsoft-edge", "microsoft-edge-stable")
+    )
+    if any(shutil.which(executable) for executable in executables):
         return True
     roots = [
         os.environ.get("PROGRAMFILES", ""),
         os.environ.get("PROGRAMFILES(X86)", ""),
         os.environ.get("LOCALAPPDATA", ""),
     ]
-    relative = (
-        Path("Google") / "Chrome" / "Application" / "chrome.exe"
-        if channel == "chrome"
-        else Path("Microsoft") / "Edge" / "Application" / "msedge.exe"
-    )
-    return any(root and (Path(root) / relative).is_file() for root in roots)
+    if any(
+        root
+        and (
+            Path(root)
+            / (
+                Path("Google") / "Chrome" / "Application" / "chrome.exe"
+                if channel == "chrome"
+                else Path("Microsoft") / "Edge" / "Application" / "msedge.exe"
+            )
+        ).is_file()
+        for root in roots
+    ):
+        return True
+    if sys.platform == "darwin":
+        app_name = "Google Chrome" if channel == "chrome" else "Microsoft Edge"
+        return any(
+            (root / f"{app_name}.app" / "Contents" / "MacOS" / app_name).is_file()
+            for root in (Path("/Applications"), Path.home() / "Applications")
+        )
+    return False
 
 
 def _is_local_url(value: str) -> bool:
@@ -241,12 +262,10 @@ class BrowserQARunner:
                     page_errors = _find_tool(tools, "page", "error")
                     network = _find_tool(tools, "network", "request")
                     close = _find_tool(tools, "close")
-                    if not all(
-                        (navigate, snapshot, console, page_errors, network, close)
-                    ):
+                    if not all((navigate, snapshot, console, network, close)):
                         return self._unverified(
                             "MCP must expose navigation, snapshot, "
-                            "console, page-error, network, and close tools."
+                            "console, network, and close tools."
                         )
 
                     await client.call_tool(
@@ -267,11 +286,15 @@ class BrowserQARunner:
                         autonomy_mode=autonomy_mode,
                         readonly_browser=True,
                     )
-                    page_result = await client.call_tool(
-                        page_errors["name"],
-                        _tool_arguments(page_errors, channel=channel),
-                        autonomy_mode=autonomy_mode,
-                        readonly_browser=True,
+                    page_result = (
+                        await client.call_tool(
+                            page_errors["name"],
+                            _tool_arguments(page_errors, channel=channel),
+                            autonomy_mode=autonomy_mode,
+                            readonly_browser=True,
+                        )
+                        if page_errors is not None
+                        else {}
                     )
                     network_result = await client.call_tool(
                         network["name"],
@@ -322,17 +345,28 @@ class BrowserQARunner:
                 )
             finally:
                 close = _find_tool(tools, "close")
-                if close is not None:
+                try:
+                    if close is not None:
+                        try:
+                            async with asyncio.timeout(
+                                BROWSER_QA_CLEANUP_TIMEOUT_SEC
+                            ):
+                                await client.call_tool(
+                                    close["name"],
+                                    _tool_arguments(close, channel=channel),
+                                    autonomy_mode="A",
+                                    cleanup=True,
+                                )
+                        except Exception as exc:
+                            logger.warning("browser_qa_tool_cleanup_failed", error=str(exc))
+                finally:
                     try:
-                        await client.call_tool(
-                            close["name"],
-                            _tool_arguments(close, channel=channel),
-                            autonomy_mode="A",
-                            cleanup=True,
-                        )
-                    except (MCPError, TimeoutError, OSError):
-                        pass
-                await client.__aexit__(None, None, None)
+                        async with asyncio.timeout(
+                            BROWSER_QA_CLEANUP_TIMEOUT_SEC
+                        ):
+                            await client.__aexit__(None, None, None)
+                    except Exception as exc:
+                        logger.warning("browser_qa_client_cleanup_failed", error=str(exc))
 
     @staticmethod
     def _unverified(reason: str) -> dict:

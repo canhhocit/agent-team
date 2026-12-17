@@ -2,11 +2,6 @@ import asyncio
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.core.config import get_settings
 from app.db.session import get_db
 from app.models.enums import ApprovalStatus, TaskStatus
@@ -22,6 +17,10 @@ from app.schemas.platform import TaskCreate, TaskOut
 from app.services.audit import record_audit_log
 from app.services.git_diff import GitDiffError, task_git_diff
 from app.services.workflow_runner import WorkflowRunner
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
@@ -64,7 +63,11 @@ async def create_task(payload: TaskCreate, db: AsyncSession = Depends(get_db)) -
     await db.refresh(task)
 
     notify_uid = int(payload.actor_id) if payload.actor_id.isdigit() else project.created_by
-    WorkflowRunner.get().schedule_start(task.id, notify_uid)
+    WorkflowRunner.get().schedule_start(
+        task.id,
+        notify_uid,
+        project_id=str(project.id),
+    )
     return task
 
 
@@ -136,6 +139,7 @@ async def clarify_task(
         approval.id,
         {"answers": answer_text},
         payload.actor_id,
+        project_id=str(task.project_id),
     )
     return {"task_id": str(task_id), "status": "RESUMING"}
 

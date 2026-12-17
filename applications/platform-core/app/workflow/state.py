@@ -15,6 +15,7 @@ class SDLCState(TypedDict, total=False):
     external_docs_context: str
     clarification_questions: list[str]
     clarification_answers: str | None
+    clarification_history: list[dict]
     clarification_round: int
     max_clarification_rounds: int
     srs_summary: str

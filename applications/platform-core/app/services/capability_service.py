@@ -1,10 +1,7 @@
-import asyncio
-import ipaddress
 import json
 import os
 import re
 import secrets
-import socket
 import tempfile
 import time
 import uuid
@@ -13,11 +10,16 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.core.config import get_settings
 from app.models.tables import Capability, Project, ProjectCapabilityOverride
+from app.services.mcp_security import validate_stdio_command
+from app.services.url_security import (
+    PublicURLValidationError,
+    assert_public_host,
+    validate_public_https_url,
+)
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 MAX_CAPABILITY_BYTES = 512 * 1024
 FETCH_TIMEOUT_SECONDS = 10
@@ -224,14 +226,19 @@ class CapabilityService:
         capabilities = await self.list_effective(db, project_id=project_id, role=role)
         tokens = {
             word.casefold()
-            for word in re.findall(r"[A-Za-z0-9_-]{3,}", task_context)
+            for word in re.findall(r"[^\W_]{2,}", task_context, flags=re.UNICODE)
         }
         parts: list[str] = []
         used = 0
         for capability, enabled, roles in capabilities:
             if not enabled or capability.kind != "skill" or role not in roles:
                 continue
-            header = f"[Skill: {capability.name}]\n{capability.description}".strip()
+            description = " ".join((capability.description or "").split())
+            header = (
+                f"- {capability.name[:80]}: {description[:180]}"
+                if description
+                else f"- {capability.name[:80]}"
+            )
             remaining = MAX_SKILL_CONTEXT_CHARS - used
             if remaining <= 0:
                 break
@@ -245,8 +252,9 @@ class CapabilityService:
             keywords = {
                 word.casefold()
                 for word in re.findall(
-                    r"[A-Za-z0-9_-]{3,}",
+                    r"[^\W_]{2,}",
                     f"{capability.name} {capability.description}",
+                    flags=re.UNICODE,
                 )
             }
             if not tokens.intersection(keywords):
@@ -290,55 +298,20 @@ class CapabilityService:
 
     @staticmethod
     def _validate_source_url(source_url: str) -> str:
-        parsed = urlparse(source_url.strip())
-        if (
-            parsed.scheme != "https"
-            or not parsed.hostname
-            or parsed.username
-            or parsed.password
-            or parsed.port not in (None, 443)
-        ):
-            raise CapabilityInstallError("Capability sources must use a public HTTPS URL.")
-        host = parsed.hostname.rstrip(".").casefold()
-        if (
-            host in {"localhost", "localhost.localdomain"}
-            or host.endswith((".localhost", ".local", ".internal"))
-        ):
-            raise CapabilityInstallError("Local and private capability URLs are not allowed.")
         try:
-            address = ipaddress.ip_address(host)
-        except ValueError:
-            address = None
-        if address is not None and not address.is_global:
-            raise CapabilityInstallError("Local and private capability URLs are not allowed.")
-        return source_url.strip()
+            return validate_public_https_url(source_url)
+        except PublicURLValidationError as exc:
+            raise CapabilityInstallError(str(exc)) from exc
 
     async def _assert_public_host(self, source_url: str) -> None:
-        if self._transport is not None:
-            return
-        host = urlparse(source_url).hostname or ""
-        if host.casefold() in {
-            "github.com",
-            "api.github.com",
-            "raw.githubusercontent.com",
-            "gist.githubusercontent.com",
-        }:
-            return
         try:
-            addresses = await asyncio.wait_for(
-                asyncio.to_thread(
-                    socket.getaddrinfo,
-                    host,
-                    443,
-                    0,
-                    socket.SOCK_STREAM,
-                ),
-                timeout=FETCH_TIMEOUT_SECONDS,
+            await assert_public_host(
+                source_url,
+                transport=self._transport,
+                timeout_seconds=FETCH_TIMEOUT_SECONDS,
             )
-        except (OSError, TimeoutError) as exc:
-            raise CapabilityInstallError(f"Could not resolve capability source host: {host}") from exc
-        if any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
-            raise CapabilityInstallError("Local and private capability URLs are not allowed.")
+        except PublicURLValidationError as exc:
+            raise CapabilityInstallError(str(exc)) from exc
 
     async def _download_source(self, source_url: str) -> tuple[bytes, str]:
         parsed = urlparse(source_url)
@@ -498,6 +471,10 @@ class CapabilityService:
             args = value.get("args", [])
             if not isinstance(command, str) or not command.strip():
                 raise CapabilityInstallError("stdio MCP configuration requires a command.")
+            try:
+                command = validate_stdio_command(command)
+            except ValueError as exc:
+                raise CapabilityInstallError(str(exc)) from exc
             if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
                 raise CapabilityInstallError("MCP args must be a list of strings.")
             config.update({"command": command, "args": args[:64]})
@@ -517,6 +494,8 @@ class CapabilityService:
         name = str(name or value.get("name") or config.get("url") or config.get("command") or "MCP server")
         description = str(value.get("description", f"MCP {transport} server"))[:2000]
         slug = cls._slug(str(value.get("slug", name)))
+        if not slug:
+            raise CapabilityInstallError("MCP name does not produce a valid slug.")
         trust_level = value.get("trust_level", "write_requires_approval")
         if trust_level not in {"read_only", "write_requires_approval"}:
             raise CapabilityInstallError("Unsupported MCP trust level.")

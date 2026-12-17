@@ -3,11 +3,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import structlog
-from fastapi import Depends, FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-
 from app.api.v1 import (
     agents,
     approvals,
@@ -28,6 +23,11 @@ from app.db.base import Base
 from app.db.session import engine
 from app.services.cleanup_service import CleanupService
 from app.services.workflow_runner import WorkflowRunner
+from fastapi import Depends, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import inspect, text
 
 logger = structlog.get_logger(__name__)
 
@@ -50,9 +50,23 @@ async def lifespan(app: FastAPI):
     runner = WorkflowRunner.get()
     cleanup_task: asyncio.Task | None = None
     try:
-        if settings.database_url.startswith("sqlite"):
-            async with engine.begin() as conn:
+        async with engine.begin() as conn:
+            if settings.database_url.startswith("sqlite"):
                 await conn.run_sync(Base.metadata.create_all)
+            has_tasks_table = await conn.run_sync(
+                lambda sync_conn: inspect(sync_conn).has_table("tasks")
+            )
+            if has_tasks_table:
+                task_columns = await conn.run_sync(
+                    lambda sync_conn: {
+                        column["name"]
+                        for column in inspect(sync_conn).get_columns("tasks")
+                    }
+                )
+                if "failure_reason" not in task_columns:
+                    await conn.execute(
+                        text("ALTER TABLE tasks ADD COLUMN failure_reason TEXT")
+                    )
         if settings.minio_endpoint:
             try:
                 from app.services.storage_s3 import MinIOArtifactStorage

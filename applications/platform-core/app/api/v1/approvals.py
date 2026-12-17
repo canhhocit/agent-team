@@ -1,16 +1,15 @@
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.db.session import get_db
 from app.models.enums import ApprovalStatus
 from app.models.tables import ApprovalRequest, Project, Task
 from app.services.audit import record_audit_log
 from app.services.workflow_runner import WorkflowRunner
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/approvals", tags=["approvals"])
 
@@ -88,5 +87,10 @@ async def decide_approval(
         details={"task_id": str(req.task_id), "action_type": req.action_type},
     )
     await db.commit()
-    WorkflowRunner.get().schedule_resume(req.id, norm, payload.decided_by_user)
+    WorkflowRunner.get().schedule_resume(
+        req.id,
+        norm,
+        payload.decided_by_user,
+        project_id=str(req.project_id),
+    )
     return {"id": str(req.id), "status": req.status}

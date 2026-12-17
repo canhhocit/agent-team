@@ -76,7 +76,7 @@ async def cmd_install(message: Message, platform: PlatformClient) -> None:
         await message.answer("Cú pháp: <code>/install &lt;url&gt;</code>", parse_mode="HTML")
         return
     try:
-        preview = await platform._request(
+        preview = await platform.request(
             "POST",
             "/api/v1/capabilities/preview-install",
             json={"source_url": parts[1].strip()},
@@ -131,7 +131,7 @@ async def on_install_decision(
             await callback.answer(f"Không lấy được project: {exc.detail}", show_alert=True)
             return
     try:
-        result = await platform._request(
+        result = await platform.request(
             "POST",
             "/api/v1/capabilities/confirm-install",
             json=body,
@@ -186,7 +186,7 @@ async def cmd_skills(
         if project_code:
             project = await platform.get_project(project_code)
             project_id = project["id"]
-        capabilities = await platform._request(
+        capabilities = await platform.request(
             "GET",
             "/api/v1/capabilities",
             params={"project_id": project_id} if project_id else None,
@@ -224,11 +224,11 @@ async def on_capability_toggle(
 ) -> None:
     try:
         if callback_data.scope == "global":
-            capabilities = await platform._request("GET", "/api/v1/capabilities")
+            capabilities = await platform.request("GET", "/api/v1/capabilities")
             capability = next(
                 item for item in capabilities if item["id"] == callback_data.capability_id
             )
-            await platform._request(
+            await platform.request(
                 "PATCH",
                 f"/api/v1/capabilities/{callback_data.capability_id}",
                 json={"global_enabled": not capability["global_enabled"]},
@@ -239,7 +239,7 @@ async def on_capability_toggle(
                 await callback.answer("Chưa chọn project.", show_alert=True)
                 return
             project = await platform.get_project(project_code)
-            capabilities = await platform._request(
+            capabilities = await platform.request(
                 "GET",
                 "/api/v1/capabilities",
                 params={"project_id": project["id"]},
@@ -247,12 +247,12 @@ async def on_capability_toggle(
             capability = next(
                 item for item in capabilities if item["id"] == callback_data.capability_id
             )
-            await platform._request(
+            await platform.request(
                 "PUT",
                 f"/api/v1/projects/{project['id']}/capabilities/{callback_data.capability_id}",
                 json={
                     "enabled": not capability["enabled"],
-                    "roles": capability["roles"],
+                    "roles": capability.get("roles_override"),
                 },
             )
     except (PlatformAPIError, StopIteration) as exc:

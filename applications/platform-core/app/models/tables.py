@@ -2,24 +2,23 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
+from app.db.base import Base
 from sqlalchemy import (
+    JSON,
     BigInteger,
     Boolean,
     DateTime,
     ForeignKey,
     Integer,
-    JSON,
     Numeric,
     String,
     Text,
-    Uuid,
     UniqueConstraint,
+    Uuid,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
-
-from app.db.base import Base
 
 JSONVariant = JSON().with_variant(JSONB(), "postgresql")
 
@@ -106,6 +105,7 @@ class Task(Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="QUEUED", nullable=False, index=True)
+    failure_reason: Mapped[str | None] = mapped_column(Text)
     autonomy_mode_override: Mapped[str | None] = mapped_column(String(8))
     assigned_team: Mapped[str | None] = mapped_column(String(32))
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

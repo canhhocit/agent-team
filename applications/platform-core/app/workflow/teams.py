@@ -4,8 +4,6 @@ import re
 import uuid
 from pathlib import Path
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.models.enums import PermissionTier
 from app.services.agent_runtime import AgentRuntime
 from app.services.execution_broker import TestExecutionBackend, TestStatus
@@ -20,6 +18,7 @@ from app.services.patch_service import (
 from app.services.repo_context import build_repo_context
 from app.services.workspace import ensure_project_workspace
 from app.workflow.state import SDLCState
+from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def analyze_ba_clarifications(
@@ -49,28 +48,59 @@ async def analyze_ba_clarifications(
         workflow_run_id=workflow_run_id,
         prompt=(
             "Check only for material ambiguity, contradiction, or missing decisions that block "
-            "a useful implementation. Do not ask cosmetic or inferable questions. Return exactly "
+            "a useful implementation. Do not repeat resolved questions or ask cosmetic or "
+            "inferable questions. Re-check the requirements after all prior answers. Return exactly "
             'one JSON object: {"clarification_questions": ["short question"]}. Use an empty array '
             "when the request is sufficiently clear.\n\n"
+            f"[Prior clarification history]\n"
+            f"{json.dumps(state.get('clarification_history', []), ensure_ascii=False)}\n\n"
             f"[User request]\n{goal}\n\n"
             f"[Repository context]\n{repo_context[:5000]}\n\n"
             f"[External document context]\n{external_docs[:12000]}"
         ),
     )
     content = response["content"].strip()
-    content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.IGNORECASE).strip()
-    try:
-        analysis = json.loads(content)
-    except json.JSONDecodeError as exc:
-        raise ValueError("BA clarification analysis must be valid JSON.") from exc
-    questions = analysis.get("clarification_questions", [])
+    analysis = _parse_clarification_json(content)
+    questions = (
+        analysis.get("clarification_questions", [])
+        if isinstance(analysis, dict)
+        else []
+    )
     if not isinstance(questions, list) or not all(isinstance(item, str) for item in questions):
-        raise ValueError("BA clarification_questions must be a list of strings.")
+        questions = []
     normalized_questions = [item.strip()[:400] for item in questions if item.strip()][:5]
     return {
         "external_docs_context": external_docs,
         "clarification_questions": normalized_questions,
     }
+
+
+def _parse_clarification_json(content: str) -> dict:
+    fenced = re.search(
+        r"```(?:json)?\s*(.*?)```",
+        content,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    candidates = [fenced.group(1)] if fenced else []
+    candidates.append(content)
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        try:
+            value = json.loads(candidate.strip())
+        except json.JSONDecodeError:
+            value = None
+        if isinstance(value, dict):
+            return value
+        for index, character in enumerate(candidate):
+            if character != "{":
+                continue
+            try:
+                value, _ = decoder.raw_decode(candidate[index:])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict):
+                return value
+    return {}
 
 
 def _extract_feature_list(srs: str) -> list[dict]:
@@ -246,6 +276,30 @@ def _extract_dev_outputs(
         if html_code and ("<html" in html_code.lower() or "<!doctype" in html_code.lower()):
             files["index.html"] = html_code
     return files, patches
+
+
+def _validate_disjoint_dev_outputs(
+    backend_files: dict[str, str],
+    backend_patches: list[SearchReplacePatch],
+    frontend_files: dict[str, str],
+    frontend_patches: list[SearchReplacePatch],
+) -> None:
+    backend_paths = set(backend_files) | {
+        patch.file_path for patch in backend_patches
+    }
+    frontend_paths = set(frontend_files) | {
+        patch.file_path for patch in frontend_patches
+    }
+    backend_normalized = {path.replace("\\", "/").casefold() for path in backend_paths}
+    frontend_normalized = {
+        path.replace("\\", "/").casefold() for path in frontend_paths
+    }
+    duplicate_paths = sorted(backend_normalized & frontend_normalized)
+    if duplicate_paths:
+        raise ValueError(
+            "DEV agents returned changes for overlapping files: "
+            + ", ".join(duplicate_paths)
+        )
 
 
 async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession) -> dict:
@@ -476,11 +530,12 @@ async def run_dev_team(
 
     def collect_output_files() -> dict[str, str]:
         if complexity != "SMALL":
-            duplicate_paths = backend_files.keys() & frontend_files.keys()
-            if duplicate_paths:
-                raise ValueError(
-                    f"DEV agents returned duplicate files: {', '.join(sorted(duplicate_paths))}"
-                )
+            _validate_disjoint_dev_outputs(
+                backend_files,
+                backend_patches,
+                frontend_files,
+                frontend_patches,
+            )
             return {**backend_files, **frontend_files}
         return dict(frontend_files)
 

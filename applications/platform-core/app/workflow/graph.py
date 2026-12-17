@@ -2,10 +2,6 @@ import hashlib
 import re
 from typing import Any
 
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
-
 from app.core.config import get_settings
 from app.services.agent_runtime import AgentRuntime
 from app.services.browser_qa_runner import BrowserQARunner
@@ -22,6 +18,9 @@ from app.workflow.teams import (
     run_dev_team,
     run_test_team,
 )
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
 
 QA_FEEDBACK_LIMIT = 1800
 FRONTEND_SUFFIXES = {".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte"}
@@ -175,6 +174,14 @@ def build_sdlc_graph(
         return {
             "clarification_round": min(clarification_round + 1, max_rounds),
             "clarification_answers": answer.strip()[:4000],
+            "clarification_history": [
+                *state.get("clarification_history", []),
+                {
+                    "round": clarification_round + 1,
+                    "questions": state.get("clarification_questions", [])[:5],
+                    "answers": answer.strip()[:4000],
+                },
+            ],
             "clarification_questions": [],
         }
 
@@ -405,7 +412,7 @@ def build_sdlc_graph(
         route_after_ba_analysis,
         {"ba_clarification": "ba_clarification", "ba_finalize": "ba_finalize"},
     )
-    graph.add_edge("ba_clarification", "ba_finalize")
+    graph.add_edge("ba_clarification", "ba_analysis")
     graph.add_edge("ba_finalize", "ba_approval_gate")
     graph.add_conditional_edges(
         "ba_approval_gate",

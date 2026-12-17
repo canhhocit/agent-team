@@ -41,6 +41,10 @@ class PlatformClient:
             raise PlatformAPIError(resp.status_code, str(detail))
         return resp.json()
 
+    async def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        """Perform an authenticated request for API operations without a typed wrapper."""
+        return await self._request(method, path, **kwargs)
+
     async def health(self) -> dict[str, Any]:
         return await self._request("GET", "/health")
 

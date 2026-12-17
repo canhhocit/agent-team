@@ -25,6 +25,8 @@ const $ = (id) => document.getElementById(id);
 function toast(msg, isError = false) {
   const el = document.createElement("div");
   el.className = "toast";
+  el.setAttribute("role", isError ? "alert" : "status");
+  el.setAttribute("aria-live", isError ? "assertive" : "polite");
   el.style.borderColor = isError ? "rgba(244,63,94,0.6)" : "rgba(56,189,248,0.5)";
   el.textContent = msg;
   $("toastContainer").appendChild(el);
@@ -226,6 +228,7 @@ function renderCapabilities() {
 
   list.querySelectorAll("[data-capability-global]").forEach((input) => {
     input.addEventListener("change", async () => {
+      const previousValue = !input.checked;
       try {
         await api(`/capabilities/${input.dataset.capabilityGlobal}`, {
           method: "PATCH",
@@ -233,16 +236,18 @@ function renderCapabilities() {
         });
         await loadCapabilities();
       } catch (error) {
+        input.checked = previousValue;
         toast(error.message, true);
       }
     });
   });
   list.querySelectorAll('[data-capability-role="global"]').forEach((input) => {
     input.addEventListener("change", async () => {
+      const previousValue = !input.checked;
       const card = input.closest(".capability-card");
       const roles = [...card.querySelectorAll('[data-capability-role="global"]:checked')].map((item) => item.dataset.role);
       if (!roles.length) {
-        input.checked = true;
+        input.checked = previousValue;
         return toast("Hãy chọn ít nhất một role.", true);
       }
       try {
@@ -252,31 +257,38 @@ function renderCapabilities() {
         });
         await loadCapabilities();
       } catch (error) {
+        input.checked = previousValue;
         toast(error.message, true);
       }
     });
   });
   list.querySelectorAll("[data-capability-project]").forEach((input) => {
     input.addEventListener("change", async () => {
+      const previousValue = !input.checked;
       const capability = state.capabilities.find((item) => item.id === input.dataset.capabilityProject);
       try {
         await api(`/projects/${activeProjectId()}/capabilities/${capability.id}`, {
           method: "PUT",
-          body: JSON.stringify({ enabled: input.checked, roles: capability.roles || [] }),
+          body: JSON.stringify({
+            enabled: input.checked,
+            roles: capability.roles_override ?? null,
+          }),
         });
         await loadCapabilities();
       } catch (error) {
+        input.checked = previousValue;
         toast(error.message, true);
       }
     });
   });
   list.querySelectorAll('[data-capability-role="project"]').forEach((input) => {
     input.addEventListener("change", async () => {
+      const previousValue = !input.checked;
       const card = input.closest(".capability-card");
       const capability = state.capabilities.find((item) => item.id === input.dataset.id);
       const roles = [...card.querySelectorAll('[data-capability-role="project"]:checked')].map((item) => item.dataset.role);
       if (!roles.length) {
-        input.checked = true;
+        input.checked = previousValue;
         return toast("Hãy chọn ít nhất một role.", true);
       }
       try {
@@ -286,6 +298,7 @@ function renderCapabilities() {
         });
         await loadCapabilities();
       } catch (error) {
+        input.checked = previousValue;
         toast(error.message, true);
       }
     });
