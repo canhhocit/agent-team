@@ -12,8 +12,7 @@ if (-not (Test-Path $DataDir)) {
 if (-not (Test-Path (Join-Path $VenvDir "Scripts\python.exe"))) {
     Write-Host "[AI-Team Lite] Creating Python virtual environment (.venv-lite)..." -ForegroundColor Cyan
     python -m venv $VenvDir
-    & (Join-Path $VenvDir "Scripts\pip.exe") install --upgrade pip
-    & (Join-Path $VenvDir "Scripts\pip.exe") install -e $CoreDir aiosqlite
+    & (Join-Path $VenvDir "Scripts\pip.exe") install -e $CoreDir
 }
 
 # Load .env if it exists (still works even if .env does not exist yet!)
@@ -30,6 +29,12 @@ if (Test-Path $EnvFile) {
 if (-not $env:DATABASE_URL) {
     $DbPath = (Join-Path $DataDir "aiteam.db") -replace "\\", "/"
     $env:DATABASE_URL = "sqlite+aiosqlite:///$DbPath"
+}
+if (-not $env:REDIS_URL) {
+    $env:REDIS_URL = ""
+}
+if (-not $env:MINIO_ENDPOINT) {
+    $env:MINIO_ENDPOINT = ""
 }
 if (-not $env:WORKSPACE_ROOT) {
     $env:WORKSPACE_ROOT = Join-Path $RepoRoot "workspace"

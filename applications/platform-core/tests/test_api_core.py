@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 from cryptography.fernet import Fernet
@@ -9,11 +10,50 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 os.environ["INTERNAL_API_TOKEN"] = "test-internal-token"
 os.environ["FERNET_SECRET_KEY"] = Fernet.generate_key().decode("utf-8")
 
-from app.core.config import get_settings  # noqa: E402
+from app.api.v1.events import _event_stream  # noqa: E402
+from app.core.config import Settings, get_settings  # noqa: E402
 from app.core.security import decrypt_secret, encrypt_secret  # noqa: E402
 from app.db.base import Base  # noqa: E402
 from app.db.session import get_db  # noqa: E402
 from app.main import app  # noqa: E402
+
+
+def test_default_settings_use_lite_services(monkeypatch):
+    for key in (
+        "DATABASE_URL",
+        "REDIS_URL",
+        "MINIO_ENDPOINT",
+        "LITELLM_URL",
+        "DOCKER_PROXY_URL",
+        "SANDBOX_ENABLED",
+        "SANDBOX_HOST_WORKSPACE_ROOT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.database_url.startswith("sqlite+aiosqlite:")
+    assert settings.redis_url == ""
+    assert settings.minio_endpoint == ""
+    assert settings.litellm_url == ""
+    assert settings.docker_proxy_url == ""
+    assert settings.sandbox_enabled is False
+    assert settings.sandbox_host_workspace_root == ""
+
+
+async def test_event_stream_uses_local_bus_without_redis(monkeypatch):
+    monkeypatch.setenv("REDIS_URL", "")
+    get_settings.cache_clear()
+    stream = _event_stream()
+    try:
+        message = await anext(stream)
+        assert json.loads(message.removeprefix("data: ").strip()) == {
+            "type": "CONNECTED",
+            "mode": "local",
+        }
+    finally:
+        await stream.aclose()
+        get_settings.cache_clear()
 
 
 @pytest.fixture

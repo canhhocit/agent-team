@@ -1,4 +1,3 @@
-import aioboto3
 from app.core.config import get_settings
 
 
@@ -7,6 +6,8 @@ class MinIOArtifactStorage:
 
     def __init__(self) -> None:
         self.settings = get_settings()
+        import aioboto3
+
         self.session = aioboto3.Session()
 
     async def ensure_buckets(self) -> None:

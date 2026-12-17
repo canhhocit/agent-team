@@ -2,11 +2,10 @@ import asyncio
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
-import redis.asyncio as aioredis
 import structlog
 from langgraph.checkpoint.memory import MemorySaver
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.types import Command
 from sqlalchemy import select
 
@@ -34,7 +33,7 @@ class WorkflowRunner:
         self.settings = get_settings()
         self._checkpointer_cm = None
         self.checkpointer = None
-        self.redis: aioredis.Redis | None = None
+        self.redis: Any | None = None
         self.runtime = AgentRuntime()
         self.graph = None
 
@@ -45,20 +44,31 @@ class WorkflowRunner:
         return cls._instance
 
     async def startup(self) -> None:
-        try:
-            self.redis = aioredis.from_url(self.settings.redis_url, decode_responses=True)
-            await self.redis.ping()
-        except Exception as exc:
-            logger.info("redis_unavailable_using_local_event_bus", error=str(exc))
-            self.redis = None
+        if self.settings.redis_url:
+            try:
+                import redis.asyncio as aioredis
+
+                self.redis = aioredis.from_url(self.settings.redis_url, decode_responses=True)
+                await self.redis.ping()
+            except ImportError as exc:
+                logger.warning("redis_dependency_missing_using_local_event_bus", error=str(exc))
+                self.redis = None
+            except Exception as exc:
+                logger.info("redis_unavailable_using_local_event_bus", error=str(exc))
+                self.redis = None
 
         pg_dsn = self.settings.database_url.replace("postgresql+asyncpg://", "postgresql://")
         if pg_dsn.startswith("postgresql://"):
             try:
+                from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
                 self._checkpointer_cm = AsyncPostgresSaver.from_conn_string(pg_dsn)
                 self.checkpointer = await self._checkpointer_cm.__aenter__()
                 await self.checkpointer.setup()
                 logger.info("workflow_checkpointer_ready", backend="postgres")
+            except ImportError as exc:
+                logger.warning("postgres_checkpoint_dependency_missing_using_memory", error=str(exc))
+                self.checkpointer = MemorySaver()
             except Exception as exc:
                 logger.warning("postgres_checkpointer_fallback", error=str(exc))
                 self.checkpointer = MemorySaver()

@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,10 +11,10 @@ class Settings(BaseSettings):
     app_env: str = "development"
     log_level: str = "INFO"
 
-    database_url: str = "postgresql+asyncpg://aiteam:change_me_postgres_password@postgres:5432/aiteam"
-    redis_url: str = "redis://:change_me_redis_password@redis:6379/0"
+    database_url: str = "sqlite+aiosqlite:///./data/aiteam.db"
+    redis_url: str = ""
 
-    minio_endpoint: str = "http://minio:9000"
+    minio_endpoint: str = ""
     minio_access_key: str = "aiteam_minio"
     minio_secret_key: str = "change_me_minio_password"
     minio_bucket_artifacts: str = "aiteam-artifacts"
@@ -22,7 +23,7 @@ class Settings(BaseSettings):
     internal_api_token: str = "change_me_internal_api_token"
     fernet_secret_key: str = ""
 
-    litellm_url: str = "http://litellm:4000"
+    litellm_url: str = ""
     litellm_master_key: str = "sk-aiteam-master-change-me"
     openai_api_key: str = ""
     anthropic_api_key: str = ""
@@ -34,10 +35,14 @@ class Settings(BaseSettings):
     telegram_allowed_user_ids: str = ""
     max_concurrent_llm_requests: int = 5
 
-    docker_proxy_url: str = "http://docker-proxy:2375"
-    max_concurrent_sandboxes: int = 2
-    sandbox_timeout_sec: int = 300
-    host_workspace_root: str = "/app/workspace"
+    docker_proxy_url: str = ""
+    sandbox_enabled: bool = False
+    sandbox_image: str = Field(default="aiteam-python311-test:local", min_length=1)
+    sandbox_host_workspace_root: str = ""
+    max_concurrent_sandboxes: int = Field(default=1, ge=1, le=4)
+    sandbox_timeout_sec: int = Field(default=300, ge=1, le=1800)
+    sandbox_memory_mb: int = Field(default=768, ge=128, le=4096)
+    sandbox_cpu_count: float = Field(default=1.0, gt=0, le=4.0)
 
     workspace_root: Path = Path("/app/workspace")
 

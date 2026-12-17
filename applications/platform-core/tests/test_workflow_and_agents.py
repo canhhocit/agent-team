@@ -18,10 +18,20 @@ from app.models.enums import PermissionTier  # noqa: E402
 from app.models.tables import AgentDefinition, LlmUsageLog, Project, Task, WorkflowRun  # noqa: E402
 from app.services.agent_registry import ensure_default_agents  # noqa: E402
 from app.services.agent_runtime import AgentRuntime, PermissionDeniedError, check_permission  # noqa: E402
+from app.services.execution_broker import TestExecutionResult, TestStatus  # noqa: E402
 from app.services.git_manager import GitPolicyError, GitWorkspaceManager  # noqa: E402
 from app.services.llm_gateway import BudgetExceededError, LLMGatewayClient  # noqa: E402
 from app.workflow.graph import build_sdlc_graph  # noqa: E402
-from app.workflow.teams import _extract_file_blocks, run_dev_team  # noqa: E402
+from app.workflow.teams import _extract_file_blocks, run_dev_team, run_test_team  # noqa: E402
+
+
+class FakeTestBackend:
+    def __init__(self, *results: TestExecutionResult) -> None:
+        self.results = list(results)
+
+    async def execute(self, project_code: str) -> TestExecutionResult:
+        assert project_code
+        return self.results.pop(0)
 
 
 @pytest.fixture
@@ -87,6 +97,26 @@ async def test_dev_team_checks_git_permission_before_creating_workspace(db_env):
             )
 
     assert not (tmp_path / "workspace" / "denied-project").exists()
+
+
+async def test_test_team_checks_sandbox_permission_before_execution(db_env):
+    factory, _ = db_env
+    backend = FakeTestBackend(TestExecutionResult(TestStatus.PASS, "passed", exit_code=0))
+    async with factory() as db:
+        agents = await ensure_default_agents(db)
+        tester = next(agent for agent in agents if agent.code == "test_automation")
+        tester.permission_tier = PermissionTier.READ_WORKSPACE.value
+        await db.commit()
+
+        with pytest.raises(PermissionDeniedError):
+            await run_test_team(
+                {"project_code": "project"},
+                backend,
+                AgentRuntime(),
+                db,
+            )
+
+    assert len(backend.results) == 1
 
 
 async def test_llm_gateway_fallback_and_optional_budget(db_env):
@@ -170,17 +200,14 @@ def test_extract_file_blocks_parses_project_paths():
 
 async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
     factory, tmp_path = db_env
-    qa_attempts = 0
+    backend_prompts: list[str] = []
 
     def llm_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal qa_attempts
         import json
         body = json.loads(request.content.decode("utf-8"))
         sys_prompt = body["messages"][0]["content"]
-        if "QA Lead" in sys_prompt:
-            qa_attempts += 1
-            content = "FAIL: missing null check" if qa_attempts == 1 else "PASS: all tests green"
-        elif "backend" in sys_prompt.lower():
+        if "backend" in sys_prompt.lower():
+            backend_prompts.append(body["messages"][-1]["content"])
             content = "```file path=app/main.py\nfrom fastapi import FastAPI\napp = FastAPI()\n```"
         elif "frontend" in sys_prompt.lower():
             content = "```file path=index.html\n<!doctype html><html><body>Demo</body></html>\n```"
@@ -213,13 +240,20 @@ async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
             "task_id": str(task.id),
             "workflow_run_id": str(wf.id),
             "autonomy_mode": "B",
-            "goal": "Build JWT login",
+            "goal": "Build FastAPI JWT login",
             "loop_count": 0,
             "max_loops": 3,
         }
 
     runtime = AgentRuntime(gateway=LLMGatewayClient(transport=httpx.MockTransport(llm_handler)))
-    graph = build_sdlc_graph(runtime, factory)
+    graph = build_sdlc_graph(
+        runtime,
+        factory,
+        test_backend=FakeTestBackend(
+            TestExecutionResult(TestStatus.FAIL, "Test failed.", "AssertionError: expected 2", 1),
+            TestExecutionResult(TestStatus.PASS, "Python test suite passed.", "1 passed", 0),
+        ),
+    )
     cfg = {"configurable": {"thread_id": "thread-lib-1"}}
 
     # 1. Runs BA Team and pauses at HITL interrupt
@@ -231,9 +265,15 @@ async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
     final_state = await graph.ainvoke(Command(resume="APPROVED"), config=cfg)
     assert final_state["quality_passed"] is True
     assert final_state["loop_count"] == 1
+    assert [attempt["status"] for attempt in final_state["test_attempts"]] == [
+        TestStatus.FAIL.value,
+        TestStatus.PASS.value,
+    ]
     assert final_state["escalated"] is False
     assert "COMPLETED" in final_state["final_report"]
     assert final_state["git_branch"].startswith("feat/task-")
+    assert "pyproject.toml" in backend_prompts[0]
+    assert "tests/test_*.py" in backend_prompts[0]
     assert (tmp_path / "workspace" / "lib" / "source" / "app" / "main.py").exists()
     assert (tmp_path / "workspace" / "lib" / "source" / "index.html").exists()
 
@@ -259,9 +299,7 @@ async def test_small_task_runs_only_3_agents(db_env):
         llm_calls += 1
         body = json.loads(request.content.decode("utf-8"))
         sys_prompt = body["messages"][0]["content"]
-        if "qa lead" in sys_prompt.lower():
-            content = "PASS: clean HTML"
-        elif "frontend" in sys_prompt.lower():
+        if "frontend" in sys_prompt.lower():
             content = "```html\n<!DOCTYPE html><html><body><h1>Coffee</h1></body></html>\n```"
         else:
             content = "Short 1-page landing spec"
@@ -299,11 +337,22 @@ async def test_small_task_runs_only_3_agents(db_env):
         }
 
     runtime = AgentRuntime(gateway=LLMGatewayClient(transport=httpx.MockTransport(llm_handler)))
-    graph = build_sdlc_graph(runtime, factory)
+    graph = build_sdlc_graph(
+        runtime,
+        factory,
+        test_backend=FakeTestBackend(
+            TestExecutionResult(TestStatus.UNVERIFIED, "No Python test suite was found.")
+        ),
+    )
     final_state = await graph.ainvoke(init_state, config={"configurable": {"thread_id": "thread-small-1"}})
 
-    assert llm_calls == 3
-    assert final_state["quality_passed"] is True
+    assert llm_calls == 2
+    assert final_state["test_status"] == TestStatus.UNVERIFIED.value
+    assert len(final_state["test_attempts"]) == 1
+    assert final_state["quality_passed"] is False
+    assert final_state["loop_count"] == 0
+    assert final_state["escalated"] is True
+    assert "UNVERIFIED" in final_state["final_report"]
     assert "__interrupt__" not in final_state
     assert (tmp_path / "workspace" / "fe-small" / "source" / "index.html").exists()
 
@@ -316,9 +365,7 @@ async def test_mode_c_requests_approval_at_each_workflow_boundary(db_env):
 
         body = json.loads(request.content.decode("utf-8"))
         prompt = body["messages"][0]["content"].lower()
-        if "qa lead" in prompt:
-            content = "PASS: clean HTML"
-        elif "frontend" in prompt:
+        if "frontend" in prompt:
             content = "```html\n<!DOCTYPE html><html><body><h1>Demo</h1></body></html>\n```"
         else:
             content = "Short implementation specification"
@@ -359,7 +406,13 @@ async def test_mode_c_requests_approval_at_each_workflow_boundary(db_env):
         }
 
     runtime = AgentRuntime(gateway=LLMGatewayClient(transport=httpx.MockTransport(llm_handler)))
-    graph = build_sdlc_graph(runtime, factory)
+    graph = build_sdlc_graph(
+        runtime,
+        factory,
+        test_backend=FakeTestBackend(
+            TestExecutionResult(TestStatus.PASS, "Python test suite passed.", "1 passed", 0)
+        ),
+    )
     config = {"configurable": {"thread_id": "thread-mode-c"}}
 
     ba_pause = await graph.ainvoke(initial_state, config=config)

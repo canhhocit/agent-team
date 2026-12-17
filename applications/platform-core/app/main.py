@@ -1,5 +1,7 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
+
+import structlog
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -11,8 +13,9 @@ from app.core.logging import configure_logging
 from app.core.security import verify_internal_token
 from app.db.base import Base
 from app.db.session import engine
-from app.services.storage_s3 import MinIOArtifactStorage
 from app.services.workflow_runner import WorkflowRunner
+
+logger = structlog.get_logger(__name__)
 
 
 def _resolve_web_ui_dir() -> Path | None:
@@ -33,10 +36,13 @@ async def lifespan(app: FastAPI):
     if settings.database_url.startswith("sqlite"):
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
-    try:
-        await MinIOArtifactStorage().ensure_buckets()
-    except Exception:
-        pass
+    if settings.minio_endpoint:
+        try:
+            from app.services.storage_s3 import MinIOArtifactStorage
+
+            await MinIOArtifactStorage().ensure_buckets()
+        except Exception as exc:
+            logger.warning("minio_storage_unavailable", error=str(exc))
     runner = WorkflowRunner.get()
     await runner.startup()
     yield

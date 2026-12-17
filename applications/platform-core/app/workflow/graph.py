@@ -5,6 +5,7 @@ from langgraph.types import interrupt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.agent_runtime import AgentRuntime
+from app.services.execution_broker import ExecutionBroker, TestExecutionBackend, TestStatus
 from app.workflow.state import SDLCState
 from app.workflow.teams import run_ba_team, run_dev_team, run_test_team
 
@@ -13,8 +14,10 @@ def build_sdlc_graph(
     runtime: AgentRuntime,
     db_factory: Any,
     checkpointer: Any | None = None,
+    test_backend: TestExecutionBackend | None = None,
 ):
     """Build the configurable LangGraph SDLC workflow with HITL approval and loop guard."""
+    execution_backend = test_backend or ExecutionBroker()
 
     async def request_approval(
         state: SDLCState,
@@ -92,22 +95,26 @@ def build_sdlc_graph(
 
     async def test_node(state: SDLCState) -> dict:
         async with db_factory() as db:
-            res = await run_test_team(state, runtime, db)
+            res = await run_test_team(state, execution_backend, runtime, db)
             await db.commit()
-            loop_count = int(state.get("loop_count", 0))
-            if not res["quality_passed"]:
-                loop_count += 1
-            res["loop_count"] = loop_count
-            return res
+        loop_count = int(state.get("loop_count", 0))
+        if res["test_status"] == TestStatus.FAIL.value:
+            loop_count += 1
+        attempts = list(state.get("test_attempts", []))
+        attempts.append(res.pop("test_attempt"))
+        res["loop_count"] = loop_count
+        res["test_attempts"] = attempts
+        return res
 
     async def test_approval_node(state: SDLCState) -> dict:
         return await request_approval(
             state,
             action_type="QA_RESULT_APPROVAL",
-            requested_by_agent="qa_lead",
+            requested_by_agent="test_automation",
             modes={"C"},
             details={
                 "git_branch": state.get("git_branch", ""),
+                "test_status": state.get("test_status", TestStatus.UNVERIFIED.value),
                 "quality_passed": bool(state.get("quality_passed", False)),
                 "test_report": state.get("test_report", "")[:700],
                 "bugs": state.get("bugs", [])[:5],
@@ -117,8 +124,11 @@ def build_sdlc_graph(
     def route_after_test_approval(state: SDLCState) -> str:
         if str(state.get("approval_decision", "")).upper() != "APPROVED":
             return "escalate_human"
-        if state.get("quality_passed"):
-            return "final_report"
+        test_status = state.get("test_status", TestStatus.UNVERIFIED.value)
+        if test_status != TestStatus.FAIL.value:
+            if test_status == TestStatus.PASS.value:
+                return "final_report"
+            return "escalate_human"
         if int(state.get("loop_count", 0)) >= int(state.get("max_loops", 3)):
             return "escalate_human"
         return "dev_implementation"
@@ -130,6 +140,15 @@ def build_sdlc_graph(
                 "final_report": (
                     f"Task {state['task_id']} stopped because approval "
                     f"{state.get('approval_action', 'UNKNOWN')} was rejected."
+                ),
+            }
+        test_status = state.get("test_status")
+        if test_status in {TestStatus.UNVERIFIED.value, TestStatus.ERROR.value}:
+            return {
+                "escalated": True,
+                "final_report": (
+                    f"Task {state['task_id']} was not marked as passed: "
+                    f"QA {test_status}. {state.get('test_report', '')[:800]}"
                 ),
             }
         return {
@@ -146,7 +165,8 @@ def build_sdlc_graph(
             "final_report": (
                 f"Task {state['task_id']} COMPLETED on branch {state.get('git_branch', 'N/A')}.\n"
                 f"SRS: {state.get('srs_path', 'N/A')}\n"
-                f"QA: {state.get('test_report', 'PASS')[:400]}"
+                f"QA ({state.get('test_status', 'UNVERIFIED')}, {len(state.get('test_attempts', []))} attempt(s)): "
+                f"{state.get('test_report', '')[:400]}"
             ),
         }
 

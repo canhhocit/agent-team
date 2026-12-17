@@ -3,7 +3,6 @@ import os
 from pathlib import Path
 
 import httpx
-import pytest
 from cryptography.fernet import Fernet
 from httpx import ASGITransport, AsyncClient
 from langgraph.types import Command
@@ -19,49 +18,16 @@ from app.main import app  # noqa: E402
 from app.models.tables import WorkflowRun  # noqa: E402
 from app.services.agent_registry import ensure_default_agents  # noqa: E402
 from app.services.agent_runtime import AgentRuntime  # noqa: E402
-from app.services.execution_broker import ExecutionBroker, SandboxError  # noqa: E402
+from app.services.execution_broker import TestExecutionResult, TestStatus  # noqa: E402
 from app.services.llm_gateway import LLMGatewayClient  # noqa: E402
 from app.workflow.graph import build_sdlc_graph  # noqa: E402
-
-
-async def test_execution_broker_hardened_sandbox():
-    captured_spec = {}
-    deleted_containers = []
-
-    def proxy_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/containers/create":
-            captured_spec.update(json.loads(request.content.decode("utf-8")))
-            return httpx.Response(201, json={"Id": "sbx-123"})
-        if request.url.path == "/containers/sbx-123/start":
-            return httpx.Response(204)
-        if request.url.path == "/containers/sbx-123/wait":
-            return httpx.Response(200, json={"StatusCode": 0})
-        if request.url.path == "/containers/sbx-123/logs":
-            return httpx.Response(200, text="[INFO] Tests run: 12, Failures: 0")
-        if request.method == "DELETE" and request.url.path == "/containers/sbx-123":
-            deleted_containers.append("sbx-123")
-            return httpx.Response(204)
-        return httpx.Response(404)
-
-    broker = ExecutionBroker(transport=httpx.MockTransport(proxy_handler))
-    res = await broker.run_preset("lib-mgmt", "maven_test")
-
-    assert res.exit_code == 0
-    assert "Tests run: 12" in res.logs
-    assert deleted_containers == ["sbx-123"]
-    assert captured_spec["NetworkDisabled"] is True
-    assert captured_spec["HostConfig"]["CapDrop"] == ["ALL"]
-    assert captured_spec["HostConfig"]["ReadonlyRootfs"] is True
-    assert captured_spec["HostConfig"]["Memory"] == 2048 * 1024 * 1024
-
-    with pytest.raises(SandboxError):
-        await broker.run_preset("lib-mgmt", "rm_rf_root")
 
 
 async def test_full_e2e_library_management_and_observability(tmp_path: Path):
     get_settings.cache_clear()
     settings = get_settings()
     settings.workspace_root = tmp_path / "workspace"
+    settings.litellm_url = "http://mock-litellm"
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'e2e.db'}")
     async with engine.begin() as conn:
@@ -130,7 +96,13 @@ async def test_full_e2e_library_management_and_observability(tmp_path: Path):
                 wf_id = str(wf.id)
 
             runtime = AgentRuntime(gateway=LLMGatewayClient(transport=httpx.MockTransport(llm_handler)))
-            graph = build_sdlc_graph(runtime, factory)
+            graph = build_sdlc_graph(
+                runtime,
+                factory,
+                test_backend=FakeTestBackend(
+                    TestExecutionResult(TestStatus.PASS, "Python test suite passed.", "1 passed", 0)
+                ),
+            )
             cfg = {"configurable": {"thread_id": "e2e-thread-1"}}
 
             interrupted = await graph.ainvoke(
@@ -165,7 +137,7 @@ async def test_full_e2e_library_management_and_observability(tmp_path: Path):
             m = metrics_res.json()
             assert m["projects"] == 1
             assert m["tasks"] == 1
-            assert m["agent_executions"] >= 11
+            assert m["agent_executions"] >= 8
             assert m["total_cost_usd"] > 0
     finally:
         app.dependency_overrides.clear()
@@ -175,3 +147,12 @@ async def test_full_e2e_library_management_and_observability(tmp_path: Path):
 def uuid_from_str(val: str):
     import uuid
     return uuid.UUID(val)
+
+
+class FakeTestBackend:
+    def __init__(self, result: TestExecutionResult) -> None:
+        self.result = result
+
+    async def execute(self, project_code: str) -> TestExecutionResult:
+        assert project_code
+        return self.result

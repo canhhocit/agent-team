@@ -1,49 +1,161 @@
 # AI-Team
 
-**Nền tảng điều phối agent cho quy trình phát triển phần mềm — local-first, có kiểm chứng và đang được phát triển theo hướng nghiên cứu.**
+<div align="center">
 
-AI-Team kết nối các bước phân tích yêu cầu, triển khai và kiểm thử trong một workflow có thể theo dõi. Mục tiêu hiện tại không phải tạo thêm agent cho đủ vai trò, mà xây dựng một vòng lặp phát triển nhỏ, an toàn và có bằng chứng đầu ra.
+### Đội agent phát triển phần mềm — local-first, có kiểm chứng, hướng nghiên cứu
 
-> **Trạng thái:** alpha / research. AI-Team chưa phải đội full-stack tự vận hành production. Runner Docker là tùy chọn và chưa được xác minh trên mọi cấu hình host; các giới hạn hiện tại được nêu ở [Phạm vi hiện tại](#phạm-vi-hiện-tại).
+Điều phối phân tích yêu cầu, triển khai và QA trong một workflow có thể theo dõi.<br>
+Ưu tiên **bằng chứng và độ tin cậy**, không phải số lượng agent.
 
-## Năng lực hiện có
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi&logoColor=white)
+![Workflow](https://img.shields.io/badge/Workflow-LangGraph-6B4FBB)
+![Status](https://img.shields.io/badge/Status-Research%20Preview-orange)
 
-- **Workflow BA → DEV → QA** trên FastAPI và LangGraph, có phân loại độ phức tạp để điều chỉnh số bước/agent.
-- **Ba chế độ phê duyệt:** A chạy luồng thông thường không dừng chờ duyệt; B dừng ở SRS; C dừng tại các ranh giới BA, DEV và QA.
-- **Web Command Center** được phục vụ cùng Platform Core; Telegram bot là giao diện điều khiển tùy chọn.
-- **Local-first:** SQLite và event bus trong tiến trình là mặc định. Lite mode không cần PostgreSQL, Redis, MinIO, LiteLLM proxy hay Docker để khởi động.
-- **Model gateway** hỗ trợ LiteLLM hoặc gọi trực tiếp nhà cung cấp đã cấu hình; có ghi nhận usage/latency và hỗ trợ giới hạn ngân sách theo cấu hình.
-- **Ghi nhiều file có giới hạn**, chặn đường dẫn không hợp lệ và lưu thay đổi trên Git branch cục bộ.
-- **QA có bằng chứng:** backend Docker tùy chọn chạy preset pytest Python 3.11. Chỉ kết quả tiến trình kiểm thử mới quyết định `PASS` hoặc `FAIL`; không có runner/test phù hợp thì báo `UNVERIFIED`.
+</div>
+
+> **Tình trạng:** dự án đang phát triển; chưa phải đội full-stack tự vận hành production. Lite mode dùng SQLite và không cần Docker. QA sandbox là tùy chọn, chỉ báo thành công khi có kết quả kiểm thử thực tế.
+
+## Mục lục
+
+- [Tổng quan](#tổng-quan)
+- [Kiến trúc](#kiến-trúc)
+- [Workflow và chế độ phê duyệt](#workflow-và-chế-độ-phê-duyệt)
+- [Cấu trúc repository](#cấu-trúc-repository)
+- [Bắt đầu nhanh](#bắt-đầu-nhanh)
+- [Các chế độ chạy](#các-chế-độ-chạy)
+- [Cấu hình](#cấu-hình)
+- [Kiểm thử](#kiểm-thử)
+- [Phạm vi và roadmap](#phạm-vi-và-roadmap)
+- [An toàn](#an-toàn)
+
+## Tổng quan
+
+AI-Team là workspace nghiên cứu về cách tổ chức nhiều agent để xử lý quy trình phát triển phần mềm. Platform Core cung cấp API và điều phối workflow; Web Command Center và Telegram là các giao diện điều khiển. Các thay đổi được tạo trong workspace dự án và lưu trên Git branch cục bộ.
+
+| Năng lực | Hiện trạng |
+|---|---|
+| Điều phối BA → DEV → QA | Có; LangGraph với phân loại độ phức tạp để điều chỉnh luồng |
+| Chế độ tự chủ | A/B/C với các điểm phê duyệt khác nhau |
+| Lưu trữ nhẹ | SQLite và event bus trong tiến trình mặc định |
+| Gọi mô hình | LiteLLM hoặc provider trực tiếp được cấu hình |
+| Ghi source nhiều file | Có giới hạn kích thước và kiểm tra đường dẫn |
+| QA dựa trên bằng chứng | Có backend Docker opt-in; preset hiện tại dành cho Python 3.11, FastAPI và pytest |
+| Push, merge, deploy tự động | Không; workflow chỉ làm việc với Git cục bộ |
 
 ## Kiến trúc
 
-```text
-Web Command Center ─┐
-                    ├──> FastAPI Platform Core + LangGraph
-Telegram bot ───────┘       ├── SQLite + local event bus (Lite)
-                            ├── LLM provider hoặc LiteLLM
-                            ├── Project workspace + Git branch cục bộ
-                            └── Docker QA runner (opt-in)
+### Thành phần và luồng dữ liệu
+
+```mermaid
+flowchart LR
+    Human["Người dùng"] --> Web["Web Command Center"]
+    Human --> Bot["Telegram bot<br/>(tùy chọn)"]
+    Web --> Core["Platform Core<br/>FastAPI"]
+    Bot --> Core
+
+    Core --> Flow["Workflow<br/>LangGraph"]
+    Flow --> BA["BA"]
+    BA --> DEV["DEV"]
+    DEV --> QA["QA"]
+
+    Core --> Store["SQLite mặc định<br/>PostgreSQL tùy chọn"]
+    Core --> Events["Event bus nội bộ<br/>Redis tùy chọn"]
+    Flow --> LLM["Provider trực tiếp<br/>hoặc LiteLLM"]
+    DEV --> Workspace["Project workspace<br/>Git branch cục bộ"]
+    QA -. "opt-in" .-> Runner["Docker test runner"]
 ```
 
-| Thành phần | Vị trí | Vai trò |
-|---|---|---|
-| Platform Core | `applications/platform-core` | API, workflow, lưu trữ, model gateway và điều phối tác vụ |
-| Web UI | `applications/web-ui` | Giao diện quản lý project, task, approval và workspace |
-| Telegram bot | `applications/telegram-bot` | Giao diện điều khiển qua Telegram |
-| Hạ tầng tùy chọn | `infrastructure` | Compose cho PostgreSQL, Redis, MinIO, LiteLLM và Docker socket proxy |
-| Tài liệu | `docs` | Kiến trúc và hướng dẫn vận hành |
+### Các lớp chính
 
-## Khởi chạy Lite trên Windows
+| Lớp | Công nghệ / vị trí | Trách nhiệm |
+|---|---|---|
+| Giao diện | `applications/web-ui` | Quản lý project/task, theo dõi tiến trình, approvals và workspace |
+| API / điều phối | `applications/platform-core/app/api`, `app/workflow` | REST API, workflow BA/DEV/QA và quyền agent |
+| Dịch vụ lõi | `applications/platform-core/app/services` | Model gateway, event bus, workspace, Git và execution broker |
+| Bot | `applications/telegram-bot` | Giao diện chat tùy chọn, kiểm soát người dùng bằng allowlist |
+| Hạ tầng | `infrastructure` | Docker Compose cho PostgreSQL, Redis, MinIO, LiteLLM và proxy sandbox |
+
+## Workflow và chế độ phê duyệt
+
+### Luồng tác vụ
+
+```mermaid
+flowchart TD
+    Request["Mục tiêu người dùng"] --> Classify["Phân loại độ phức tạp"]
+    Classify --> BA["BA: tạo SRS"]
+    BA --> GateB{"Mode B/C cần duyệt?"}
+    GateB -- "Có" --> ApproveBA["Chờ phê duyệt"]
+    GateB -- "Không" --> DEV["DEV: tạo thay đổi"]
+    ApproveBA --> DEV
+    DEV --> GateC{"Mode C cần duyệt?"}
+    GateC -- "Có" --> ApproveDEV["Chờ phê duyệt"]
+    GateC -- "Không" --> QA["QA: chạy test nếu đủ điều kiện"]
+    ApproveDEV --> QA
+    QA --> Result{"Kết quả thực tế"}
+    Result -- "FAIL" --> Retry{"Còn lượt sửa?"}
+    Retry -- "Có" --> DEV
+    Retry -- "Không" --> Report["Báo lỗi"]
+    Result -- "PASS" --> ApproveQA{"Mode C?"}
+    ApproveQA -- "Có" --> ApproveResult["Chờ duyệt QA"]
+    ApproveQA -- "Không" --> Done["Hoàn tất có bằng chứng"]
+    Result -- "UNVERIFIED / ERROR" --> Report
+    ApproveResult --> Done
+```
+
+`PASS` chỉ đến từ test process thực sự. Thiếu Docker, image, test suite, dependency được hỗ trợ hoặc workspace mount hợp lệ sẽ không được coi là pass. Chỉ lỗi test thực tế mới đi vào vòng lặp sửa có giới hạn; `UNVERIFIED` và `ERROR` được báo riêng.
+
+### Autonomy modes
+
+| Mode | Hành vi |
+|---|---|
+| **A** | Chạy BA → DEV → QA không dừng ở các phê duyệt thông thường |
+| **B** | Tạm dừng để người dùng duyệt SRS trước khi triển khai |
+| **C** | Tạm dừng tại các ranh giới BA, DEV và QA |
+
+Các mode này không biến push, merge, deploy hoặc thao tác phá hủy thành tự động. AI-Team hiện không tự publish thay đổi lên remote.
+
+## Cấu trúc repository
+
+```text
+agent-team/
+├── applications/
+│   ├── platform-core/
+│   │   ├── app/
+│   │   │   ├── api/v1/       # REST endpoints
+│   │   │   ├── core/         # Settings, security, logging
+│   │   │   ├── db/           # SQLAlchemy engine/session
+│   │   │   ├── models/       # Database models and enums
+│   │   │   ├── services/     # LLM, events, Git, workspace, QA
+│   │   │   └── workflow/     # BA → DEV → QA graph and teams
+│   │   ├── tests/
+│   │   ├── Dockerfile
+│   │   └── Dockerfile.test-runner
+│   ├── web-ui/               # HTML, CSS, vanilla JavaScript
+│   └── telegram-bot/         # aiogram bot and handlers
+├── docs/                     # Architecture, daily reports, QA guide
+├── infrastructure/
+│   ├── docker-compose.yml
+│   ├── litellm/
+│   └── postgres/
+├── workspace/                # Project workspaces (runtime data)
+├── artifacts/                # Generated artifacts (runtime data)
+├── backups/                  # Backups (runtime data)
+├── .env.example              # Safe configuration template
+└── run-local.ps1             # Lightweight Windows launcher
+```
+
+Các thư mục runtime được giữ ngoài mã nguồn; `.env`, `data/`, virtual environments và cache bị Git ignore.
+
+## Bắt đầu nhanh
 
 ### Yêu cầu
 
 - Windows PowerShell
 - Python **3.11 trở lên**
-- API key từ một nhà cung cấp model được hỗ trợ nếu muốn chạy tác vụ có gọi LLM
+- API key của một provider được hỗ trợ nếu muốn chạy tác vụ có gọi LLM
 
-### Cài đặt và chạy
+### Khởi chạy Lite
 
 ```powershell
 git clone https://github.com/canhhocit/agent-team.git
@@ -52,23 +164,65 @@ Copy-Item .env.example .env
 notepad .env
 ```
 
-Trong `.env`, điền **một** trong các cấu hình provider như `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, hoặc `NINEROUTER_API_BASE` cùng `NINEROUTER_API_KEY`. Hãy thay `INTERNAL_API_TOKEN` bằng giá trị riêng, không dùng token mẫu. Không chia sẻ hoặc commit file `.env`.
+Trong `.env`, cấu hình **một** provider: `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, hoặc cả `NINEROUTER_API_BASE` và `NINEROUTER_API_KEY`. Thay các token/secret mẫu trước khi sử dụng. Có thể tạo giá trị cho hai khóa bảo mật cục bộ bằng Python:
 
-Sau đó chạy:
+```powershell
+python -c "import base64,secrets; print('INTERNAL_API_TOKEN='+secrets.token_urlsafe(32)); print('FERNET_SECRET_KEY='+base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
+```
+
+Chép các giá trị được in ra vào `.env`, sau đó chạy:
 
 ```powershell
 .\run-local.ps1
 ```
 
-Lần đầu chạy, script tạo `.venv-lite` và cài Platform Core ở chế độ tối giản. Dữ liệu SQLite được lưu trong `data/aiteam.db`; mặc định không khởi chạy các dịch vụ Docker. Script mở Web Command Center tại `http://127.0.0.1:8000`.
+Lần đầu chạy, script tự tạo `.venv-lite` và cài core dependencies. Lite dùng SQLite tại `data/aiteam.db`, lưu project dưới `workspace/` và không khởi động Docker hay các service phụ.
 
-- Web UI: `http://127.0.0.1:8000`
-- API docs: `http://127.0.0.1:8000/docs`
-- Health check: `http://127.0.0.1:8000/health`
+| Điểm truy cập | Địa chỉ |
+|---|---|
+| Web Command Center | `http://127.0.0.1:8000` |
+| OpenAPI / Swagger | `http://127.0.0.1:8000/docs` |
+| Health check | `http://127.0.0.1:8000/health` |
 
-Khi Web UI yêu cầu token, nhập giá trị `INTERNAL_API_TOKEN` trong `.env`.
+Khi giao diện yêu cầu token, nhập giá trị `INTERNAL_API_TOKEN` trong `.env`.
 
-## Chạy kiểm thử
+## Các chế độ chạy
+
+| Chế độ | Dùng khi nào | Thành phần |
+|---|---|---|
+| **Lite (mặc định)** | Phát triển và dùng cục bộ, tiết kiệm tài nguyên | Platform Core, SQLite, event bus trong tiến trình |
+| **Compose** | Cần các dịch vụ hạ tầng riêng | PostgreSQL, Redis, MinIO, LiteLLM, Platform Core và Telegram bot |
+| **Sandbox profile** | Muốn thực thi pytest trong container | Compose stack cùng Docker socket proxy và image test runner |
+
+Compose stack cần nhiều tài nguyên và không cần thiết cho lần chạy Lite đầu tiên. Lệnh khởi chạy stack đầy đủ:
+
+```powershell
+docker compose --env-file .env -f infrastructure/docker-compose.yml up -d --build
+```
+
+QA sandbox phải được bật riêng bằng `SANDBOX_ENABLED=true`, build image Python 3.11 và cấu hình đúng đường dẫn workspace mà Docker daemon nhìn thấy. Thực hiện theo [hướng dẫn Local QA Runner](docs/local-qa-runner.md); đừng bật sandbox trước khi kiểm tra bind mount trên máy đích.
+
+## Cấu hình
+
+Các giá trị mẫu nằm trong `.env.example`. Không commit `.env` thật.
+
+| Biến | Mục đích | Mặc định / ghi chú |
+|---|---|---|
+| `DATABASE_URL` | Database của Platform Core | SQLite trong Lite; Compose thiết lập PostgreSQL |
+| `REDIS_URL` | Event bus / Redis tùy chọn | Rỗng trong Lite |
+| `LITELLM_URL` | LiteLLM proxy nếu sử dụng | Rỗng; có thể gọi provider trực tiếp |
+| `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` | Direct provider | Cấu hình một provider |
+| `NINEROUTER_API_BASE`, `NINEROUTER_API_KEY` | Provider tương thích OpenAI | Cần cấu hình cả hai |
+| `INTERNAL_API_TOKEN` | Bảo vệ API nội bộ và UI | Thay giá trị mẫu |
+| `FERNET_SECRET_KEY` | Mã hóa giá trị cấu hình nhạy cảm | Tạo khóa hợp lệ riêng |
+| `TELEGRAM_BOT_TOKEN` | Bật Telegram bot | Không cần cho Lite Web UI |
+| `SANDBOX_ENABLED` | Cho phép QA gọi Docker runner | `false` |
+| `SANDBOX_HOST_WORKSPACE_ROOT` | Workspace path phía Docker daemon | Bắt buộc nếu bật sandbox |
+| `SANDBOX_TIMEOUT_SEC`, `SANDBOX_MEMORY_MB`, `SANDBOX_CPU_COUNT` | Giới hạn runner | Mặc định 300 giây, 768 MiB, 1 CPU |
+
+## Kiểm thử
+
+Cài core ở chế độ development và chạy platform-core tests:
 
 ```powershell
 python -m venv .venv
@@ -78,33 +232,34 @@ Push-Location .\applications\platform-core
 Pop-Location
 ```
 
-Telegram bot có bộ dependency và test riêng trong `applications/telegram-bot`.
+Telegram bot có dependency/test riêng trong `applications/telegram-bot`. Docker QA dùng image đã build sẵn; khi chạy test, runner không tải/cài dependency từ mạng.
 
-## QA trong Docker (tùy chọn)
+## Phạm vi và roadmap
 
-QA sandbox **tắt mặc định**. Khi không có test hoặc runner phù hợp, hệ thống không giả định thành công mà trả về `UNVERIFIED`. Runner hiện hỗ trợ phạm vi hẹp: dự án Python 3.11 có FastAPI, manifest và pytest tests được nhận diện; không cài dependency từ mạng khi chạy test.
+AI-Team đang ở giai đoạn **research preview**. Hiện đã có Lite mode, workflow BA/DEV/QA, ghi source nhiều file có giới hạn và backend QA có kết quả cấu trúc. Những phần sau vẫn cần hoàn thiện:
 
-Xem [hướng dẫn Local QA Runner](docs/local-qa-runner.md) để build image, cấu hình `SANDBOX_ENABLED` và `SANDBOX_HOST_WORKSPACE_ROOT`, cũng như khởi chạy Compose profile. Trên Docker Desktop/Windows, cần xác minh đường dẫn workspace mà Docker daemon nhìn thấy trước khi bật runner.
+1. **Kiểm chứng runner trên máy thật:** build image, xác minh bind mount Docker Desktop/Windows và đo RAM, thời gian khởi động, dung lượng.
+2. **Vòng lặp trên repository hiện hữu:** agent cần list/read/search/diff có giới hạn trước khi sửa code hiện có.
+3. **Độ bền tác vụ:** hủy, phục hồi, lưu attempt/artifact/diff và trạng thái cuối nhất quán.
+4. **Vertical slice:** chứng minh một tác vụ FastAPI/SQLite end-to-end trên repo thật, gồm sửa theo test lỗi và báo cáo có bằng chứng.
+5. **Đánh giá nghiên cứu:** benchmark single-agent, BA/DEV/QA cố định và routing theo độ phức tạp; đo chất lượng, chi phí, latency, RAM và can thiệp của con người.
 
-## Phạm vi hiện tại
+Chưa mở rộng nhiều framework, tự động push/merge/deploy hay tăng agent count trước khi có kết quả benchmark chứng minh lợi ích.
 
-AI-Team đang phát triển theo từng lát cắt nhỏ. Các giới hạn quan trọng:
+## An toàn
 
-- Workflow DEV chưa có vòng lặp công cụ tổng quát để đọc và hiểu đầy đủ repository hiện hữu trước khi sửa; tác vụ vừa/lớn phụ thuộc vào output nhiều file theo định dạng quy ước.
-- QA Docker đã có backend và kiểm thử mô phỏng, nhưng smoke test thực tế cùng xác minh bind mount trên Docker Desktop/Windows vẫn cần thực hiện.
-- Hủy/khôi phục tác vụ bền vững, báo cáo diff/artifact xuyên suốt và đo RAM/độ trễ thực tế chưa hoàn chỉnh.
-- Chưa có benchmark phiên bản hóa để kết luận cấu hình agent/model nào tối ưu.
-- Workflow tạo Git branch và commit **cục bộ**; không tự push, merge hay deploy.
+- Không commit `.env`, API keys, token hoặc khóa mã hóa. `.env.example` chỉ là template.
+- Lite server bind trên `127.0.0.1`; không expose trực tiếp ra Internet.
+- Không chạy code do model tạo trực tiếp trên host. QA runner chỉ bật theo yêu cầu và có giới hạn CPU/RAM/thời gian; nếu preflight không đạt, kết quả phải là `UNVERIFIED`.
+- Runner được cấu hình không có network, workspace/root filesystem chỉ đọc và giới hạn log. Đây là biện pháp giảm rủi ro, không thay thế đánh giá bảo mật cho môi trường production.
+- Thay secret mẫu và đọc kỹ cấu hình trước khi chạy Compose hoặc bật Docker socket proxy.
 
-Các ưu tiên nghiên cứu tiếp theo là hoàn thiện thao tác đọc/list/search/diff có giới hạn, chứng minh một vertical slice end-to-end trên repo thật, cải thiện phục hồi workflow và đo chất lượng cùng chi phí trên benchmark lặp lại.
+## Tài liệu
 
-## Cấu hình và an toàn
-
-- `.env` chứa thông tin nhạy cảm và được Git ignore. Chỉ đưa secret vào máy tin cậy; không commit secret hoặc token mẫu.
-- Lite server bind trên loopback (`127.0.0.1`); không mở trực tiếp ra Internet.
-- Không chạy code do model tạo trực tiếp trên host. Docker QA là opt-in; thiếu Docker hoặc preflight không đạt phải được xem là chưa xác minh.
-- Không bật sandbox trước khi đọc cấu hình và xác nhận workspace mount đúng theo [hướng dẫn runner](docs/local-qa-runner.md).
+- [Local QA Runner](docs/local-qa-runner.md)
+- [Thiết kế kiến trúc Phase 0](docs/PHASE0-ARCHITECTURE-DESIGN.md)
+- [Tổng quan hệ thống dạng HTML](docs/ai-team-system-overview.html)
 
 ## Giấy phép
 
-Chưa khai báo giấy phép phân phối trong repository. Hãy liên hệ chủ dự án trước khi tái phân phối hoặc sử dụng thương mại.
+Repository hiện chưa khai báo giấy phép phân phối. Vui lòng liên hệ chủ dự án trước khi tái phân phối hoặc sử dụng thương mại.

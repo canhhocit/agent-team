@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import PermissionTier
 from app.services.agent_runtime import AgentRuntime
+from app.services.execution_broker import TestExecutionBackend, TestStatus
 from app.services.git_manager import GitWorkspaceManager
 from app.services.workspace import ensure_project_workspace
 from app.services.workspace_tools import write_workspace_files
@@ -166,13 +167,21 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
             prompt=f"Design architecture for:\n{spec_ctx}{bugs_context}",
         )
         arch_summary = arch["content"][:1000]
+        stack_context = f"{state['goal']}\n{arch['content']}".lower()
+        test_guidance = ""
+        if "fastapi" in stack_context:
+            test_guidance = (
+                "\nFor this FastAPI task, target Python 3.11 and SQLite. Include a pyproject.toml "
+                "with requires-python >=3.11, declare only dependencies available in the prebuilt "
+                "FastAPI test image, and include pytest tests under tests/test_*.py."
+            )
         be = await runtime.run_agent(
             db, agent_code="dev_backend", project_id=pid, task_id=tid, workflow_run_id=wid,
             prompt=(
                 f"Implement the backend on branch {branch} based on:\n{arch['content']}{bugs_context}\n"
                 "Return each complete source or test file as a fenced block in this exact format:\n"
                 "```file path=relative/path\nfile contents\n```\n"
-                "Use only paths inside the project source directory. Include tests when appropriate."
+                f"Use only paths inside the project source directory. Include tests when appropriate.{test_guidance}"
             ),
         )
         be_summary = be["content"][:600]
@@ -249,45 +258,38 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
     }
 
 
-async def run_test_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession) -> dict:
-    """Phase 9: TEST Team scales from 1 agent (SMALL/MEDIUM) to 3 agents (LARGE)."""
-    pid = uuid.UUID(state["project_id"])
-    tid = uuid.UUID(state["task_id"])
-    wid = uuid.UUID(state["workflow_run_id"])
-    complexity = state.get("complexity", "MEDIUM")
+async def run_test_team(
+    state: SDLCState,
+    backend: TestExecutionBackend,
+    runtime: AgentRuntime,
+    db: AsyncSession,
+) -> dict:
+    """Run the task's tests and use process evidence as the sole quality verdict."""
+    await runtime.require_permission(
+        db,
+        agent_code="test_automation",
+        required_tier=PermissionTier.RUN_SANDBOX_CMD,
+    )
+    result = await backend.execute(state["project_code"])
+    report_lines = [f"QA status: {result.status.value}", result.summary]
+    if result.exit_code is not None:
+        report_lines.append(f"Exit code: {result.exit_code}")
+    if result.logs:
+        report_lines.append(f"Logs:\n{result.logs[:1200]}")
 
-    if complexity in {"SMALL", "MEDIUM"}:
-        qa = await runtime.run_agent(
-            db, agent_code="qa_lead", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=(
-                f"Evaluate quality gate for:\n{state.get('dev_changes', '')[:800]}\n"
-                "Reply starting with PASS or FAIL followed by any bug items."
-            ),
-        )
-    else:
-        cases = await runtime.run_agent(
-            db, agent_code="test_case_designer", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=f"Design test cases for:\n{state.get('srs_summary', state['goal'])}",
-        )
-        api_test = await runtime.run_agent(
-            db, agent_code="test_api", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=f"Evaluate API & integration behavior for:\n{state.get('dev_changes', '')}",
-        )
-        qa = await runtime.run_agent(
-            db, agent_code="qa_lead", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=(
-                f"Evaluate quality gate.\nTest Cases:\n{cases['content'][:600]}\n"
-                f"API Results:\n{api_test['content'][:600]}\n"
-                "Reply starting with PASS or FAIL followed by any bug items."
-            ),
-        )
-
-    verdict = qa["content"].strip()
-    passed = verdict.upper().startswith("PASS")
-    bugs = [] if passed else [verdict[:500]]
+    bugs = []
+    if result.status is TestStatus.FAIL:
+        bugs.append(f"{result.summary}\n{result.logs[:1200]}")
 
     return {
-        "test_report": verdict[:1200],
+        "test_status": result.status.value,
+        "test_report": "\n".join(report_lines)[:1800],
+        "test_attempt": {
+            "status": result.status.value,
+            "summary": result.summary[:500],
+            "exit_code": result.exit_code,
+            "logs": result.logs[:1200],
+        },
         "bugs": bugs,
-        "quality_passed": passed,
+        "quality_passed": result.status is TestStatus.PASS,
     }

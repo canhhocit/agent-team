@@ -26,7 +26,9 @@ class SDLCState(TypedDict, total=False):
     review_notes: str
 
     # TEST Phase
+    test_status: str
     test_report: str
+    test_attempts: list[dict]
     bugs: list[str]
     quality_passed: bool
 

@@ -1,8 +1,9 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator
+from typing import Any
 
-import redis.asyncio as aioredis
+import structlog
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 
@@ -11,26 +12,33 @@ from app.services.event_bus import get_event_bus
 
 router = APIRouter(prefix="/events", tags=["events"])
 EVENT_CHANNEL = "aiteam:events"
+logger = structlog.get_logger(__name__)
 
 
 async def _event_stream() -> AsyncGenerator[str, None]:
     settings = get_settings()
-    redis_client: aioredis.Redis | None = None
+    redis_client: Any | None = None
     pubsub = None
     use_redis = False
 
-    try:
-        redis_client = aioredis.from_url(settings.redis_url, decode_responses=True)
-        await redis_client.ping()
-        pubsub = redis_client.pubsub()
-        await pubsub.subscribe(EVENT_CHANNEL)
-        use_redis = True
-    except Exception:
-        if redis_client is not None:
+    if settings.redis_url:
+        try:
+            import redis.asyncio as aioredis
+
+            redis_client = aioredis.from_url(settings.redis_url, decode_responses=True)
+            await redis_client.ping()
+            pubsub = redis_client.pubsub()
+            await pubsub.subscribe(EVENT_CHANNEL)
+            use_redis = True
+        except ImportError as exc:
+            logger.warning("redis_dependency_missing_using_local_event_bus", error=str(exc))
+        except Exception as exc:
+            logger.info("redis_unavailable_using_local_event_bus", error=str(exc))
+        if not use_redis and redis_client is not None:
             try:
                 await redis_client.aclose()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("redis_client_close_failed", error=str(exc))
             redis_client = None
 
     try:
@@ -59,13 +67,13 @@ async def _event_stream() -> AsyncGenerator[str, None]:
             try:
                 await pubsub.unsubscribe(EVENT_CHANNEL)
                 await pubsub.aclose()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("redis_pubsub_close_failed", error=str(exc))
         if redis_client is not None:
             try:
                 await redis_client.aclose()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("redis_client_close_failed", error=str(exc))
 
 
 @router.get("/stream")

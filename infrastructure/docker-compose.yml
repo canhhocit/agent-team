@@ -120,7 +120,13 @@ services:
       LITELLM_URL: http://litellm:4000
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-aiteam-master-change-me}
       DOCKER_PROXY_URL: http://docker-proxy:2375
-      MAX_CONCURRENT_SANDBOXES: 2
+      SANDBOX_ENABLED: ${SANDBOX_ENABLED:-false}
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-aiteam-python311-test:local}
+      SANDBOX_HOST_WORKSPACE_ROOT: ${SANDBOX_HOST_WORKSPACE_ROOT:-}
+      MAX_CONCURRENT_SANDBOXES: ${MAX_CONCURRENT_SANDBOXES:-1}
+      SANDBOX_TIMEOUT_SEC: ${SANDBOX_TIMEOUT_SEC:-300}
+      SANDBOX_MEMORY_MB: ${SANDBOX_MEMORY_MB:-768}
+      SANDBOX_CPU_COUNT: ${SANDBOX_CPU_COUNT:-1.0}
       DEFAULT_AUTONOMY_MODE: ${DEFAULT_AUTONOMY_MODE:-A}
       BUDGET_ENFORCEMENT_ENABLED: ${BUDGET_ENFORCEMENT_ENABLED:-false}
       DEFAULT_TASK_BUDGET_USD: ${DEFAULT_TASK_BUDGET_USD:-5.00}
@@ -167,12 +173,13 @@ services:
     cpus: 0.5
 
   docker-proxy:
+    profiles: ["sandbox"]
     image: tecnativa/docker-socket-proxy:latest
     container_name: ai-team-docker-proxy
     restart: unless-stopped
     environment:
       CONTAINERS: 1
-      EXEC: 1
+      EXEC: 0
       IMAGES: 1
       INFO: 1
       POST: 1
@@ -184,7 +191,7 @@ services:
       COMMIT: 0
       CONFIGS: 0
       DISTRIBUTION: 0
-      EVENTS: 1
+      EVENTS: 0
       NETWORKS: 0
       NODES: 0
       PLUGINS: 0
