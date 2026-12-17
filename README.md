@@ -206,6 +206,14 @@ docker compose --env-file .env -f infrastructure/docker-compose.yml up -d --buil
 
 Lite mặc định dùng `SANDBOX_MODE=local`: static check và `pytest -q --tb=short` chạy trong shared virtualenv với timeout tối đa 60 giây và whitelist biến môi trường. Đây **không phải sandbox**: test code chạy trên host và có thể truy cập tài nguyên máy; chỉ dùng với workspace đáng tin cậy. Muốn cách ly tốt hơn, chọn `SANDBOX_MODE=docker`, bật `SANDBOX_ENABLED=true`, build image Python 3.11 và cấu hình đúng đường dẫn workspace mà Docker daemon nhìn thấy. Xem [hướng dẫn Local QA Runner](docs/local-qa-runner.md).
 
+### Skills, BA clarification và Browser QA
+
+Tab **Skills & MCP** hỗ trợ cài capability theo quy trình Preview → Confirm, bật/tắt Global hoặc theo project và giới hạn role BA/DEV/QA. Skill chỉ được nạp khi role và ngữ cảnh phù hợp; MCP stdio chỉ chạy on-demand, truyền đúng `env_keys` đã cấu hình và được đóng sau mỗi lượt gọi. BA nhận nội dung Google Docs/Sheets chỉ khi MCP tương ứng được bật cho role BA; nếu tài liệu không thể đọc, trạng thái đó được nêu rõ. Khi BA phát hiện câu hỏi quan trọng, trả lời trong Web UI hoặc dùng Telegram `/clarify <task_id> <câu trả lời>` để tiếp tục workflow.
+
+Browser QA là tùy chọn: chỉ chạy khi có capability Playwright/Chrome DevTools được bật cho QA và task có thay đổi frontend hoặc tiêu chí UI. Cấu hình `BROWSER_QA_BASE_URL` trỏ tới URL loopback đang phục vụ ứng dụng cần kiểm tra và cài sẵn Chrome hoặc Edge theo `BROWSER_QA_BROWSER_CHANNEL`. Thiếu browser/MCP hoặc URL sẽ trả `UNVERIFIED`, không báo pass giả; phiên browser được đóng sau khi thu thập snapshot, console, page error và network failures.
+
+Workflow chạy qua worker pool có giới hạn; task của cùng project được tuần tự hóa để tránh xung đột Git, còn các project khác nhau có thể chạy song song. DEV backend/frontend có thể sinh thay đổi đồng thời trên các DB session riêng, sau đó kiểm tra file trùng và áp dụng patch theo thứ tự.
+
 ## Cấu hình
 
 Các giá trị mẫu nằm trong `.env.example`. Không commit `.env` thật.
@@ -221,6 +229,7 @@ Các giá trị mẫu nằm trong `.env.example`. Không commit `.env` thật.
 | `FERNET_SECRET_KEY` | Mã hóa giá trị cấu hình nhạy cảm | Tạo khóa hợp lệ riêng |
 | `TELEGRAM_BOT_TOKEN` | Bật Telegram bot | Không cần cho Lite Web UI |
 | `MAX_CONCURRENT_LLM_REQUESTS` | Giới hạn đồng thời để giảm RAM đỉnh | `1` trong `.env.example` |
+| `MAX_CONCURRENT_TASKS` | Số workflow worker tối đa; cùng project vẫn tuần tự | `2` |
 | `LOCAL_EVENT_QUEUE_MAXSIZE` | Số event tối đa giữ cho mỗi SSE client | `100`; event cũ nhất bị bỏ khi đầy |
 | `CLEANUP_ENABLED` | Bật dọn `logs/` và `artifacts/` | `true` |
 | `CLEANUP_MAX_AGE_DAYS` | Tuổi tối đa của file | `7`; file cũ bị xóa trước |
@@ -232,6 +241,9 @@ Các giá trị mẫu nằm trong `.env.example`. Không commit `.env` thật.
 | `SANDBOX_ENABLED` | Cho phép QA gọi Docker runner | `false`; chỉ áp dụng khi `SANDBOX_MODE=docker` |
 | `SANDBOX_HOST_WORKSPACE_ROOT` | Workspace path phía Docker daemon | Bắt buộc nếu bật Docker runner |
 | `SANDBOX_TIMEOUT_SEC`, `SANDBOX_MEMORY_MB`, `SANDBOX_CPU_COUNT` | Giới hạn runner | Mặc định 300 giây, 768 MiB, 1 CPU |
+| `BROWSER_QA_BASE_URL` | URL loopback cho Browser QA khi đã bật MCP QA | Rỗng; nếu cần kiểm tra phải cấu hình URL đang chạy |
+| `BROWSER_QA_BROWSER_CHANNEL` | Trình duyệt có sẵn ưu tiên dùng | `chrome` hoặc `msedge` |
+| `BROWSER_QA_TIMEOUT_SEC` | Giới hạn thời gian một phiên Browser QA | `45`, tối đa `120` giây |
 
 ## Kiểm thử
 

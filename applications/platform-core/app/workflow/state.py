@@ -12,8 +12,15 @@ class SDLCState(TypedDict, total=False):
 
     # BA Phase
     ba_notes: dict[str, str]
+    external_docs_context: str
+    clarification_questions: list[str]
+    clarification_answers: str | None
+    clarification_round: int
+    max_clarification_rounds: int
     srs_summary: str
     srs_path: str
+    srs_document: str
+    feature_list: list[dict]
 
     # Approval Gate
     approval_action: str
@@ -25,6 +32,7 @@ class SDLCState(TypedDict, total=False):
     dev_changes: str
     dev_error: dict[str, str | None]
     review_notes: str
+    changed_files: list[str]
 
     # TEST Phase
     test_status: str
@@ -32,6 +40,7 @@ class SDLCState(TypedDict, total=False):
     test_attempts: list[dict]
     bugs: list[str]
     quality_passed: bool
+    browser_qa: dict
 
     # Loop & Output
     loop_count: int

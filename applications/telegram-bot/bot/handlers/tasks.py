@@ -1,3 +1,5 @@
+from html import escape
+
 from aiogram import Router
 from aiogram.filters import Command
 from aiogram.types import Message
@@ -74,3 +76,27 @@ async def cmd_task(
 
     except PlatformAPIError as exc:
         await message.answer(f"Lỗi: {exc.detail}")
+
+
+@router.message(Command("clarify"))
+async def cmd_clarify(message: Message, platform: PlatformClient) -> None:
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) != 3:
+        await message.answer(
+            "Cú pháp: <code>/clarify &lt;task_id&gt; &lt;câu trả lời&gt;</code>",
+            parse_mode="HTML",
+        )
+        return
+    try:
+        result = await platform._request(
+            "POST",
+            f"/api/v1/tasks/{parts[1]}/clarify",
+            json={"answers": parts[2], "actor_id": message.from_user.id},
+        )
+    except PlatformAPIError as exc:
+        await message.answer(f"Không gửi được câu trả lời: {escape(exc.detail)}", parse_mode="HTML")
+        return
+    await message.answer(
+        f"Đã gửi câu trả lời cho task <code>{escape(result['task_id'][:8])}</code>.",
+        parse_mode="HTML",
+    )

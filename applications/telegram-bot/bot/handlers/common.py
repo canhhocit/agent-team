@@ -29,9 +29,12 @@ async def cmd_help(message: Message) -> None:
         "• <code>/project switch &lt;code&gt;</code>\n"
         "• <code>/project archive &lt;code&gt;</code>\n"
         "• <code>/mode &lt;A|B|C&gt;</code>\n"
+        "• <code>/install &lt;url&gt;</code> — Preview rồi xác nhận cài Skill/MCP\n"
+        "• <code>/skills</code> — Xem và bật/tắt capability\n"
         "• <code>/task create &lt;tiêu đề&gt; | &lt;mô tả&gt;</code>\n"
         "• <code>/task list</code>\n"
         "• <code>/task pause &lt;id&gt;</code> | <code>/task resume &lt;id&gt;</code> | <code>/task cancel &lt;id&gt;</code>\n"
+        "• <code>/clarify &lt;task_id&gt; &lt;câu trả lời&gt;</code> — Trả lời câu hỏi BA\n"
         "• <code>/status</code> — Kiểm tra kết nối Platform Core",
         parse_mode="HTML",
     )

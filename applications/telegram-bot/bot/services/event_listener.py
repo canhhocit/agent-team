@@ -1,7 +1,8 @@
 import asyncio
-from html import escape
 import json
+from html import escape
 from pathlib import Path
+
 import redis.asyncio as aioredis
 import structlog
 from aiogram import Bot
@@ -46,8 +47,29 @@ async def _dispatch_event(bot: Bot, data: dict) -> None:
 
     if ev_type == "APPROVAL_REQUIRED":
         approval_id = data["approval_id"]
-        action_type = str(data.get("action_type") or "APPROVAL").replace("_", " ")
+        raw_action_type = str(data.get("action_type") or "APPROVAL")
+        action_type = raw_action_type.replace("_", " ")
         payload = data.get("payload") or {}
+        if raw_action_type == "BA_CLARIFICATION_REQUIRED":
+            questions = payload.get("clarification_questions") or []
+            questions_text = "\n".join(
+                f"{index}. {escape(str(question)[:400])}"
+                for index, question in enumerate(questions[:5], start=1)
+            )
+            task_id = str(data.get("task_id", ""))
+            await bot.send_message(
+                chat_id=user_id,
+                text=(
+                    "<b>BA cần làm rõ yêu cầu</b>\n"
+                    f"Project: <code>{escape(str(data.get('project_code', '')))}</code>\n"
+                    f"Task: <code>{escape(task_id[:8])}</code>\n\n"
+                    f"{questions_text}\n\n"
+                    "Trả lời bằng lệnh:\n"
+                    f"<code>/clarify {escape(task_id)} nội dung trả lời</code>"
+                ),
+                parse_mode="HTML",
+            )
+            return
         preview = (
             payload.get("srs_summary")
             or payload.get("dev_summary")

@@ -16,9 +16,13 @@ os.environ["FERNET_SECRET_KEY"] = Fernet.generate_key().decode("utf-8")
 from app.core.config import get_settings  # noqa: E402
 from app.db.base import Base  # noqa: E402
 from app.models.enums import PermissionTier  # noqa: E402
-from app.models.tables import AgentDefinition, LlmUsageLog, Project, Task, WorkflowRun  # noqa: E402
+from app.models.tables import Project, Task, WorkflowRun  # noqa: E402
 from app.services.agent_registry import ensure_default_agents  # noqa: E402
-from app.services.agent_runtime import AgentRuntime, PermissionDeniedError, check_permission  # noqa: E402
+from app.services.agent_runtime import (  # noqa: E402
+    AgentRuntime,
+    PermissionDeniedError,
+    check_permission,
+)
 from app.services.execution_broker import TestExecutionResult, TestStatus  # noqa: E402
 from app.services.git_manager import GitPolicyError, GitWorkspaceManager  # noqa: E402
 from app.services.llm_gateway import BudgetExceededError, LLMGatewayClient  # noqa: E402
@@ -245,7 +249,10 @@ async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
         import json
         body = json.loads(request.content.decode("utf-8"))
         sys_prompt = body["messages"][0]["content"]
-        if "backend" in sys_prompt.lower():
+        user_prompt = body["messages"][-1]["content"]
+        if "check only for material ambiguity" in user_prompt.lower():
+            content = '{"clarification_questions": []}'
+        elif "backend" in sys_prompt.lower():
             backend_prompts.append(body["messages"][-1]["content"])
             marker = "# legacy marker" if backend_attempts == 0 else "# updated marker"
             replacement = "# updated marker" if backend_attempts == 0 else "# repaired marker"
@@ -384,17 +391,20 @@ async def test_sdlc_workflow_stops_on_qa_limit_or_repeated_failure(
         body = json.loads(request.content.decode("utf-8"))
         system_prompt = body["messages"][0]["content"].lower()
         user_prompt = body["messages"][-1]["content"].lower()
-        if "previous workspace changes were rejected" in user_prompt:
-            correction_agents.append(
-                "dev_frontend" if "frontend" in system_prompt else "dev_backend"
-            )
-        if "backend" in system_prompt:
-            backend_prompts.append(body["messages"][-1]["content"])
-            content = "```file path=app/main.py\nfrom fastapi import FastAPI\napp = FastAPI()\n```"
-        elif "frontend" in system_prompt:
-            content = "```file path=index.html\n<!doctype html><html><body>Demo</body></html>\n```"
+        if "check only for material ambiguity" in user_prompt:
+            content = '{"clarification_questions": []}'
         else:
-            content = "Generated structured output"
+            if "previous workspace changes were rejected" in user_prompt:
+                correction_agents.append(
+                    "dev_frontend" if "frontend" in system_prompt else "dev_backend"
+                )
+            if "backend" in system_prompt:
+                backend_prompts.append(body["messages"][-1]["content"])
+                content = "```file path=app/main.py\nfrom fastapi import FastAPI\napp = FastAPI()\n```"
+            elif "frontend" in system_prompt:
+                content = "```file path=index.html\n<!doctype html><html><body>Demo</body></html>\n```"
+            else:
+                content = "Generated structured output"
         return httpx.Response(
             200,
             json={
@@ -506,7 +516,10 @@ async def test_small_task_runs_only_3_agents(db_env):
         llm_calls += 1
         body = json.loads(request.content.decode("utf-8"))
         sys_prompt = body["messages"][0]["content"]
-        if "frontend" in sys_prompt.lower():
+        user_prompt = body["messages"][-1]["content"].lower()
+        if "check only for material ambiguity" in user_prompt:
+            content = '{"clarification_questions": []}'
+        elif "frontend" in sys_prompt.lower():
             content = "```html\n<!DOCTYPE html><html><body><h1>Coffee</h1></body></html>\n```"
         else:
             content = "Short 1-page landing spec"
@@ -553,7 +566,7 @@ async def test_small_task_runs_only_3_agents(db_env):
     )
     final_state = await graph.ainvoke(init_state, config={"configurable": {"thread_id": "thread-small-1"}})
 
-    assert llm_calls == 2
+    assert llm_calls == 3
     assert final_state["test_status"] == TestStatus.UNVERIFIED.value
     assert len(final_state["test_attempts"]) == 1
     assert final_state["quality_passed"] is False
@@ -572,7 +585,10 @@ async def test_mode_c_requests_approval_at_each_workflow_boundary(db_env):
 
         body = json.loads(request.content.decode("utf-8"))
         prompt = body["messages"][0]["content"].lower()
-        if "frontend" in prompt:
+        user_prompt = body["messages"][-1]["content"].lower()
+        if "check only for material ambiguity" in user_prompt:
+            content = '{"clarification_questions": []}'
+        elif "frontend" in prompt:
             content = "```html\n<!DOCTYPE html><html><body><h1>Demo</h1></body></html>\n```"
         else:
             content = "Short implementation specification"

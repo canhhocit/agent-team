@@ -1,19 +1,34 @@
 import asyncio
 import uuid
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.db.session import get_db
-from app.models.enums import TaskStatus
-from app.models.tables import AgentExecution, LlmUsageLog, Project, Task, WorkflowRun
+from app.models.enums import ApprovalStatus, TaskStatus
+from app.models.tables import (
+    AgentExecution,
+    ApprovalRequest,
+    LlmUsageLog,
+    Project,
+    Task,
+    WorkflowRun,
+)
 from app.schemas.platform import TaskCreate, TaskOut
 from app.services.audit import record_audit_log
 from app.services.git_diff import GitDiffError, task_git_diff
 from app.services.workflow_runner import WorkflowRunner
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
+
+
+class ClarificationAnswerIn(BaseModel):
+    answers: str = Field(min_length=1, max_length=4000)
+    actor_id: int = 1
 
 
 @router.post("", response_model=TaskOut, status_code=status.HTTP_202_ACCEPTED)
@@ -74,6 +89,55 @@ async def get_task(task_id: uuid.UUID, db: AsyncSession = Depends(get_db)) -> Ta
     if not task:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
     return task
+
+
+@router.post("/{task_id}/clarify")
+async def clarify_task(
+    task_id: uuid.UUID,
+    payload: ClarificationAnswerIn,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    task = await db.scalar(select(Task).where(Task.id == task_id))
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    approval = await db.scalar(
+        select(ApprovalRequest).where(
+            ApprovalRequest.task_id == task_id,
+            ApprovalRequest.action_type == "BA_CLARIFICATION_REQUIRED",
+            ApprovalRequest.status == ApprovalStatus.AP_PENDING.value,
+        )
+    )
+    if approval is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Task has no pending BA clarification request.",
+        )
+    answer_text = payload.answers.strip()
+    if not answer_text:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Clarification answers cannot be blank.",
+        )
+
+    approval.status = ApprovalStatus.AP_APPROVED.value
+    approval.decided_by_user = payload.actor_id
+    approval.decided_at = datetime.now(UTC)
+    await record_audit_log(
+        db,
+        actor_type="USER",
+        actor_id=str(payload.actor_id),
+        project_id=task.project_id,
+        action="BA_CLARIFICATION_ANSWERED",
+        target_resource=f"task:{task_id}",
+        details={"approval_id": str(approval.id)},
+    )
+    await db.commit()
+    WorkflowRunner.get().schedule_resume(
+        approval.id,
+        {"answers": answer_text},
+        payload.actor_id,
+    )
+    return {"task_id": str(task_id), "status": "RESUMING"}
 
 
 @router.get("/{task_id}/diff")

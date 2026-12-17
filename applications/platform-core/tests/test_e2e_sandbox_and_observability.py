@@ -45,7 +45,10 @@ async def test_full_e2e_library_management_and_observability(tmp_path: Path):
     def llm_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         sys_prompt = body["messages"][0]["content"]
-        if "qa lead" in sys_prompt.lower():
+        user_prompt = body["messages"][-1]["content"].lower()
+        if "check only for material ambiguity" in user_prompt:
+            content = '{"clarification_questions": []}'
+        elif "qa lead" in sys_prompt.lower():
             content = "PASS: 100% tests passed"
         elif "backend" in sys_prompt.lower():
             content = "```file path=app/main.py\nfrom fastapi import FastAPI\napp = FastAPI()\n```"

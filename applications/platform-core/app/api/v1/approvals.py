@@ -1,5 +1,6 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -63,6 +64,11 @@ async def decide_approval(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
     if req.status != ApprovalStatus.AP_PENDING.value:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Approval already decided")
+    if req.action_type == "BA_CLARIFICATION_REQUIRED":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Use POST /api/v1/tasks/{task_id}/clarify to answer BA questions.",
+        )
 
     norm = payload.decision.strip().upper()
     if norm not in {"APPROVED", "REJECTED"}:
@@ -70,7 +76,7 @@ async def decide_approval(
 
     req.status = ApprovalStatus.AP_APPROVED.value if norm == "APPROVED" else ApprovalStatus.AP_REJECTED.value
     req.decided_by_user = payload.decided_by_user
-    req.decided_at = datetime.now(timezone.utc)
+    req.decided_at = datetime.now(UTC)
 
     await record_audit_log(
         db,

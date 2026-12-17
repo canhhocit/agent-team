@@ -1,6 +1,7 @@
 import asyncio
 import json
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -24,6 +25,14 @@ logger = structlog.get_logger(__name__)
 EVENT_CHANNEL = "aiteam:events"
 
 
+@dataclass(frozen=True)
+class _WorkflowJob:
+    kind: str
+    item_id: uuid.UUID
+    notify_user_id: int | None
+    decision: Any = None
+
+
 class WorkflowRunner:
     """Manages background execution, checkpointing, and Redis event publishing for SDLC workflows."""
 
@@ -36,6 +45,12 @@ class WorkflowRunner:
         self.redis: Any | None = None
         self.runtime = AgentRuntime(event_publisher=self._publish)
         self.graph = None
+        self._task_queue: asyncio.Queue[_WorkflowJob] = asyncio.Queue(
+            maxsize=max(4, self.settings.max_concurrent_tasks * 4)
+        )
+        self._workers: list[asyncio.Task] = []
+        self._producer_tasks: set[asyncio.Task] = set()
+        self._project_locks: dict[str, asyncio.Lock] = {}
 
     @classmethod
     def get(cls) -> "WorkflowRunner":
@@ -76,12 +91,85 @@ class WorkflowRunner:
             logger.info("workflow_checkpointer_ready", backend="memory_lite")
             self.checkpointer = MemorySaver()
         self.graph = build_sdlc_graph(self.runtime, AsyncSessionLocal, checkpointer=self.checkpointer)
+        self._start_workers()
 
     async def shutdown(self) -> None:
+        for task in tuple(self._producer_tasks):
+            task.cancel()
+        if self._producer_tasks:
+            await asyncio.gather(*self._producer_tasks, return_exceptions=True)
+        self._producer_tasks.clear()
+        for worker in self._workers:
+            worker.cancel()
+        if self._workers:
+            await asyncio.gather(*self._workers, return_exceptions=True)
+        self._workers.clear()
+        while not self._task_queue.empty():
+            self._task_queue.get_nowait()
+            self._task_queue.task_done()
+        self._project_locks.clear()
         if self._checkpointer_cm is not None:
             await self._checkpointer_cm.__aexit__(None, None, None)
+            self._checkpointer_cm = None
         if self.redis is not None:
             await self.redis.aclose()
+            self.redis = None
+
+    def _start_workers(self) -> None:
+        if self._workers:
+            return
+        self._workers = [
+            asyncio.create_task(self._worker(), name=f"workflow-worker-{index + 1}")
+            for index in range(self.settings.max_concurrent_tasks)
+        ]
+
+    def _schedule(self, job: _WorkflowJob) -> None:
+        producer = asyncio.create_task(self._task_queue.put(job))
+        self._producer_tasks.add(producer)
+        producer.add_done_callback(self._producer_tasks.discard)
+
+    async def _worker(self) -> None:
+        while True:
+            job = await self._task_queue.get()
+            try:
+                project_key = await self._resolve_job_project(job)
+                project_lock = self._project_locks.setdefault(
+                    project_key,
+                    asyncio.Lock(),
+                )
+                if project_lock.locked():
+                    await self._task_queue.put(job)
+                    await asyncio.sleep(0.01)
+                    continue
+                async with project_lock:
+                    if job.kind == "start":
+                        await self._run_start(job.item_id, job.notify_user_id)
+                    else:
+                        await self._run_resume(
+                            job.item_id,
+                            job.decision,
+                            job.notify_user_id or 0,
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "workflow_worker_job_failed",
+                    job_kind=job.kind,
+                    job_id=str(job.item_id),
+                )
+            finally:
+                self._task_queue.task_done()
+
+    async def _resolve_job_project(self, job: _WorkflowJob) -> str:
+        async with AsyncSessionLocal() as db:
+            if job.kind == "start":
+                task = await db.scalar(select(Task).where(Task.id == job.item_id))
+                return str(task.project_id) if task else f"missing:{job.item_id}"
+            approval = await db.scalar(
+                select(ApprovalRequest).where(ApprovalRequest.id == job.item_id)
+            )
+            return str(approval.project_id) if approval else f"missing:{job.item_id}"
 
     async def _discard_lite_checkpoint(self, thread_id: str) -> None:
         if isinstance(self.checkpointer, MemorySaver):
@@ -97,10 +185,17 @@ class WorkflowRunner:
             logger.warning("redis_publish_failed", error=str(exc))
 
     def schedule_start(self, task_id: uuid.UUID, notify_user_id: int | None) -> None:
-        asyncio.create_task(self._run_start(task_id, notify_user_id))
+        self._schedule(_WorkflowJob("start", task_id, notify_user_id))
 
-    def schedule_resume(self, approval_id: uuid.UUID, decision: str, notify_user_id: int) -> None:
-        asyncio.create_task(self._run_resume(approval_id, decision, notify_user_id))
+    def schedule_resume(self, approval_id: uuid.UUID, decision: Any, notify_user_id: int) -> None:
+        self._schedule(
+            _WorkflowJob(
+                "resume",
+                approval_id,
+                notify_user_id,
+                decision,
+            )
+        )
 
     async def _run_start(self, task_id: uuid.UUID, notify_user_id: int | None) -> None:
         if self.graph is None:
@@ -141,6 +236,11 @@ class WorkflowRunner:
                 "max_retries": task.max_retries,
                 "last_error_hash": "",
                 "qa_feedback": "",
+                "external_docs_context": "",
+                "clarification_questions": [],
+                "clarification_answers": None,
+                "clarification_round": 0,
+                "max_clarification_rounds": 2,
             }
             user_id = notify_user_id or project.created_by
 
@@ -163,7 +263,7 @@ class WorkflowRunner:
             logger.exception("workflow_start_failed", task_id=str(task_id))
             await self._mark_failed(task_id, wf.id, user_id, str(exc))
 
-    async def _run_resume(self, approval_id: uuid.UUID, decision: str, notify_user_id: int) -> None:
+    async def _run_resume(self, approval_id: uuid.UUID, decision: Any, notify_user_id: int) -> None:
         if self.graph is None:
             return
         async with AsyncSessionLocal() as db:

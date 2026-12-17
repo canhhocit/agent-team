@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_allowed_user_ids: str = ""
     max_concurrent_llm_requests: int = Field(default=1, ge=1, le=10)
+    max_concurrent_tasks: int = Field(default=2, ge=1, le=4)
 
     local_event_queue_maxsize: int = Field(default=100, ge=1, le=10000)
     cleanup_enabled: bool = True
@@ -66,6 +67,9 @@ class Settings(BaseSettings):
     sandbox_timeout_sec: int = Field(default=300, ge=1, le=1800)
     sandbox_memory_mb: int = Field(default=768, ge=128, le=4096)
     sandbox_cpu_count: float = Field(default=1.0, gt=0, le=4.0)
+    browser_qa_base_url: str = ""
+    browser_qa_browser_channel: Literal["chrome", "msedge"] = "chrome"
+    browser_qa_timeout_sec: int = Field(default=45, ge=1, le=120)
 
     workspace_root: Path = Path("/app/workspace")
 

@@ -8,7 +8,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api.v1 import agents, approvals, env_config, events, health, models, observability, projects, tasks, workspace
+from app.api.v1 import (
+    agents,
+    approvals,
+    capabilities,
+    env_config,
+    events,
+    health,
+    models,
+    observability,
+    projects,
+    tasks,
+    workspace,
+)
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.core.security import verify_internal_token
@@ -100,6 +112,8 @@ app.include_router(observability.router, prefix="/api/v1", dependencies=v1_deps)
 app.include_router(workspace.router, prefix="/api/v1", dependencies=v1_deps)
 app.include_router(events.router, prefix="/api/v1", dependencies=v1_deps)
 app.include_router(env_config.router, prefix="/api/v1", dependencies=v1_deps)
+app.include_router(capabilities.router, prefix="/api/v1", dependencies=v1_deps)
+app.include_router(capabilities.project_router, prefix="/api/v1", dependencies=v1_deps)
 
 _web_ui_dir = _resolve_web_ui_dir()
 if _web_ui_dir is not None:

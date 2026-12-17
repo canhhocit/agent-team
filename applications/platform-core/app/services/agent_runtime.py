@@ -1,5 +1,5 @@
-from collections.abc import Awaitable, Callable
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -8,8 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import PermissionTier
 from app.models.tables import AgentDefinition, AgentExecution
+from app.services.capability_service import CapabilityService
 from app.services.event_bus import get_event_bus
 from app.services.llm_gateway import LLMGatewayClient
+from app.services.mcp_client import MCPClient
 
 TIER_RANK: dict[str, int] = {
     PermissionTier.READ_WORKSPACE.value: 1,
@@ -45,6 +47,7 @@ class AgentRuntime:
     ) -> None:
         self.gateway = gateway or LLMGatewayClient()
         self.event_publisher = event_publisher or get_event_bus().publish
+        self.capabilities = CapabilityService()
 
     async def publish_event(self, payload: dict[str, Any]) -> None:
         await self.event_publisher(
@@ -80,12 +83,29 @@ class AgentRuntime:
         prompt: str,
         instance_label: str | None = None,
         model_override: str | None = None,
+        commit_execution_before_call: bool = False,
     ) -> dict:
         agent_def = await self.require_permission(
             db,
             agent_code=agent_code,
             required_tier=PermissionTier.READ_WORKSPACE,
         )
+        role = (
+            "ba" if agent_code.startswith("ba_")
+            else "dev" if agent_code.startswith("dev_")
+            else "qa" if agent_code.startswith(("test_", "qa_"))
+            else None
+        )
+        system_prompt = agent_def.system_prompt
+        if role:
+            skill_context = await self.capabilities.resolve_skill_context(
+                db,
+                project_id=str(project_id),
+                role=role,
+                task_context=prompt,
+            )
+            if skill_context:
+                system_prompt = f"{system_prompt}\n\n[Applicable role skills]\n{skill_context}"
 
         chosen_model = model_override or agent_def.default_model_alias
         execution = AgentExecution(
@@ -99,6 +119,8 @@ class AgentRuntime:
         )
         db.add(execution)
         await db.flush()
+        if commit_execution_before_call:
+            await db.commit()
         await self.publish_event(
             {
                 "type": "EXECUTION_LOG",
@@ -119,7 +141,7 @@ class AgentRuntime:
                 model_alias=chosen_model,
                 fallback_alias=agent_def.fallback_model_alias,
                 messages=[
-                    {"role": "system", "content": agent_def.system_prompt},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": prompt},
                 ],
             )
@@ -128,6 +150,8 @@ class AgentRuntime:
             execution.output_summary = result["content"][:1000]
             execution.finished_at = datetime.now(timezone.utc)
             await db.flush()
+            if commit_execution_before_call:
+                await db.commit()
             await self.publish_event(
                 {
                     "type": "EXECUTION_LOG",
@@ -150,6 +174,8 @@ class AgentRuntime:
             execution.output_summary = str(exc)[:500]
             execution.finished_at = datetime.now(timezone.utc)
             await db.flush()
+            if commit_execution_before_call:
+                await db.commit()
             await self.publish_event(
                 {
                     "type": "EXECUTION_LOG",
@@ -161,3 +187,42 @@ class AgentRuntime:
                 }
             )
             raise
+
+    async def call_mcp_tool(
+        self,
+        db: AsyncSession,
+        *,
+        project_id: uuid.UUID,
+        role: str,
+        slug: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        autonomy_mode: str,
+    ) -> dict:
+        capabilities = await self.capabilities.list_effective(
+            db,
+            project_id=str(project_id),
+            role=role,
+        )
+        selected = next(
+            (
+                capability
+                for capability, enabled, roles in capabilities
+                if capability.slug == slug and enabled and role in roles and capability.kind == "mcp"
+            ),
+            None,
+        )
+        if selected is None:
+            raise PermissionDeniedError(
+                f"MCP capability {slug} is not enabled for project role {role}."
+            )
+        async with MCPClient(
+            selected.config_json,
+            trust_level=selected.trust_level,
+        ) as client:
+            await client.list_tools()
+            return await client.call_tool(
+                tool_name,
+                arguments,
+                autonomy_mode=autonomy_mode,
+            )

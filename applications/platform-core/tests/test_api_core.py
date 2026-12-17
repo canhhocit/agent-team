@@ -1,9 +1,11 @@
 import json
 import os
-from pathlib import Path
 import subprocess
-from cryptography.fernet import Fernet
+import uuid
+from pathlib import Path
+
 import pytest
+from cryptography.fernet import Fernet
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -11,12 +13,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 os.environ["INTERNAL_API_TOKEN"] = "test-internal-token"
 os.environ["FERNET_SECRET_KEY"] = Fernet.generate_key().decode("utf-8")
 
+from app.api.v1 import capabilities as capabilities_api  # noqa: E402
 from app.api.v1.events import _event_stream  # noqa: E402
 from app.core.config import Settings, get_settings  # noqa: E402
 from app.core.security import decrypt_secret, encrypt_secret  # noqa: E402
 from app.db.base import Base  # noqa: E402
 from app.db.session import get_db  # noqa: E402
 from app.main import app  # noqa: E402
+from app.models.enums import ApprovalStatus  # noqa: E402
+from app.models.tables import ApprovalRequest, Project, Task, WorkflowRun  # noqa: E402
+from app.services.capability_service import CapabilityService  # noqa: E402
+from app.services.workflow_runner import WorkflowRunner  # noqa: E402
 
 
 def test_default_settings_use_lite_services(monkeypatch):
@@ -241,3 +248,162 @@ def test_fernet_encryption_roundtrip():
     encrypted = encrypt_secret(secret)
     assert encrypted != secret
     assert decrypt_secret(encrypted) == secret
+
+
+async def test_capability_api_preview_confirm_overrides_and_delete(
+    test_client: AsyncClient,
+    tmp_path: Path,
+    monkeypatch,
+):
+    import httpx
+
+    headers = {"X-Internal-Token": "test-internal-token"}
+    project_response = await test_client.post(
+        "/api/v1/projects",
+        headers=headers,
+        json={"code": "capability-api", "name": "Capability API", "autonomy_mode": "B"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    content = (
+        "---\n"
+        "name: API Test Skill\n"
+        "description: Read API requirements and acceptance criteria.\n"
+        "roles: [ba, qa]\n"
+        "---\n"
+        "Check required fields and API response behavior.\n"
+    ).encode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=content,
+            headers={"content-type": "text/markdown"},
+        )
+
+    monkeypatch.setattr(
+        capabilities_api,
+        "capability_service",
+        CapabilityService(root=tmp_path, transport=httpx.MockTransport(handler)),
+    )
+    preview_response = await test_client.post(
+        "/api/v1/capabilities/preview-install",
+        headers=headers,
+        json={"source_url": "https://example.test/skills/api-test/SKILL.md"},
+    )
+    assert preview_response.status_code == 200
+    preview = preview_response.json()
+
+    confirm_response = await test_client.post(
+        "/api/v1/capabilities/confirm-install",
+        headers=headers,
+        json={
+            "preview_token": preview["preview_token"],
+            "roles": ["ba"],
+            "global_enabled": False,
+            "project_id": project_id,
+        },
+    )
+    assert confirm_response.status_code == 201
+    capability = confirm_response.json()
+
+    effective = await test_client.get(
+        "/api/v1/capabilities",
+        headers=headers,
+        params={"project_id": project_id, "role": "ba"},
+    )
+    assert effective.status_code == 200
+    assert effective.json()[0]["enabled"] is True
+    assert effective.json()[0]["roles"] == ["ba"]
+
+    disabled = await test_client.put(
+        f"/api/v1/projects/{project_id}/capabilities/{capability['id']}",
+        headers=headers,
+        json={"enabled": False, "roles": ["qa"]},
+    )
+    assert disabled.status_code == 200
+    assert disabled.json()["enabled"] is False
+
+    global_update = await test_client.patch(
+        f"/api/v1/capabilities/{capability['id']}",
+        headers=headers,
+        json={"global_enabled": True, "default_roles": ["ba", "qa"]},
+    )
+    assert global_update.status_code == 200
+    assert global_update.json()["global_enabled"] is True
+
+    delete_response = await test_client.delete(
+        f"/api/v1/capabilities/{capability['id']}",
+        headers=headers,
+    )
+    assert delete_response.status_code == 204
+    remaining = await test_client.get("/api/v1/capabilities", headers=headers)
+    assert remaining.status_code == 200
+    assert remaining.json() == []
+
+
+async def test_task_clarify_resumes_pending_ba_interaction(
+    test_client: AsyncClient,
+    tmp_path: Path,
+    monkeypatch,
+):
+    headers = {"X-Internal-Token": "test-internal-token"}
+    project_response = await test_client.post(
+        "/api/v1/projects",
+        headers=headers,
+        json={"code": "clarify-api", "name": "Clarify API", "autonomy_mode": "A"},
+    )
+    task_response = await test_client.post(
+        "/api/v1/tasks",
+        headers=headers,
+        json={
+            "project_code": "clarify-api",
+            "title": "Clarify requirement",
+            "description": "Implement the request",
+            "actor_id": "1",
+        },
+    )
+    assert project_response.status_code == 201
+    assert task_response.status_code == 202
+    project_id = project_response.json()["id"]
+    task_id = task_response.json()["id"]
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
+    async with async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)() as db:
+        task = await db.get(Task, uuid.UUID(task_id))
+        project = await db.get(Project, uuid.UUID(project_id))
+        workflow = WorkflowRun(task_id=task.id, thread_id="clarify-api-thread")
+        db.add(workflow)
+        await db.flush()
+        approval = ApprovalRequest(
+            project_id=project.id,
+            task_id=task.id,
+            workflow_run_id=workflow.id,
+            action_type="BA_CLARIFICATION_REQUIRED",
+            payload={"clarification_questions": ["Should users sign in?"]},
+            status=ApprovalStatus.AP_PENDING.value,
+            requested_by_agent="ba_requirement",
+        )
+        db.add(approval)
+        await db.commit()
+        approval_id = approval.id
+    await engine.dispose()
+
+    scheduled = []
+
+    class ResumeRecorder:
+        def schedule_resume(self, approval_id, decision, notify_user_id):
+            scheduled.append((approval_id, decision, notify_user_id))
+
+    monkeypatch.setattr(WorkflowRunner, "get", classmethod(lambda cls: ResumeRecorder()))
+    response = await test_client.post(
+        f"/api/v1/tasks/{task_id}/clarify",
+        headers=headers,
+        json={"answers": "Yes, use email and password.", "actor_id": 42},
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "RESUMING"
+    assert scheduled == [
+        (approval_id, {"answers": "Yes, use email and password."}, 42)
+    ]

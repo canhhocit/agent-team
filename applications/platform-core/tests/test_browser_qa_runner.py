@@ -1,0 +1,212 @@
+from types import SimpleNamespace
+from typing import ClassVar
+
+import pytest
+
+from app.core.config import Settings
+from app.services.browser_qa_runner import BrowserQARunner
+
+TOOLS = [
+    {
+        "name": "browser_navigate",
+        "inputSchema": {"properties": {"url": {}}, "required": ["url"]},
+    },
+    {"name": "browser_snapshot", "inputSchema": {"properties": {}}},
+    {"name": "browser_console_messages", "inputSchema": {"properties": {}}},
+    {"name": "browser_page_errors", "inputSchema": {"properties": {}}},
+    {"name": "browser_network_requests", "inputSchema": {"properties": {}}},
+    {"name": "browser_close", "inputSchema": {"properties": {}}},
+]
+
+
+class FakeCapabilityResolver:
+    def __init__(self, capabilities):
+        self.capabilities = capabilities
+
+    async def list_effective(self, db, **kwargs):
+        return self.capabilities
+
+
+class FakeClient:
+    instances: ClassVar[list] = []
+    responses: ClassVar[dict] = {}
+    fail_list_tools = False
+    fail_tool_name: str | None = None
+
+    def __init__(self, config, **kwargs):
+        self.config = config
+        self.environment = kwargs["environment"]
+        self.closed = False
+        self.calls = []
+        self.__class__.instances.append(self)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        self.closed = True
+
+    async def list_tools(self):
+        if self.fail_list_tools:
+            raise RuntimeError("MCP protocol failure")
+        return TOOLS
+
+    async def call_tool(self, name, arguments, **kwargs):
+        self.calls.append((name, arguments, kwargs))
+        if name == self.fail_tool_name:
+            raise RuntimeError("Browser action failed")
+        return self.responses.get(name, {})
+
+
+def _capability(enabled=True, trust_level="read_only"):
+    capability = SimpleNamespace(
+        kind="mcp",
+        slug="playwright",
+        name="Playwright MCP",
+        description="Browser QA",
+        config_json={
+            "transport": "stdio",
+            "command": "fake-mcp",
+            "args": [],
+            "env_keys": ["PLAYWRIGHT_TEST_TOKEN"],
+        },
+        trust_level=trust_level,
+    )
+    return [(capability, enabled, ["qa"])]
+
+
+def _runner(**kwargs):
+    settings = Settings(
+        _env_file=None,
+        browser_qa_base_url="http://127.0.0.1:8000/",
+        browser_qa_browser_channel="chrome",
+    )
+    return BrowserQARunner(
+        settings,
+        client_factory=FakeClient,
+        browser_probe=lambda channel: True,
+        **kwargs,
+    )
+
+
+async def test_browser_qa_runs_only_for_enabled_qa_mcp_capability(monkeypatch):
+    monkeypatch.setenv("PLAYWRIGHT_TEST_TOKEN", "allowed-token")
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-pass")
+    FakeClient.instances = []
+    FakeClient.responses = {}
+    result = await _runner().run(
+        object(),
+        SimpleNamespace(capabilities=FakeCapabilityResolver([])),
+        project_id="project-id",
+        autonomy_mode="B",
+    )
+    assert result is None
+    assert FakeClient.instances == []
+
+    result = await _runner().run(
+        object(),
+        SimpleNamespace(capabilities=FakeCapabilityResolver(_capability())),
+        project_id="project-id",
+        autonomy_mode="B",
+    )
+    assert result["status"] == "PASS"
+    client = FakeClient.instances[-1]
+    assert client.closed is True
+    assert client.environment == {
+        "PLAYWRIGHT_TEST_TOKEN": "allowed-token",
+        "PLAYWRIGHT_BROWSER_CHANNEL": "chrome",
+    }
+
+
+async def test_browser_qa_collects_console_page_and_network_errors(monkeypatch):
+    monkeypatch.setenv("PLAYWRIGHT_TEST_TOKEN", "allowed-token")
+    FakeClient.instances = []
+    FakeClient.responses = {
+        "browser_snapshot": {"content": [{"type": "text", "text": "page content"}]},
+        "browser_console_messages": {
+            "structuredContent": {"errors": [{"text": "TypeError: missing handler"}]}
+        },
+        "browser_page_errors": {
+            "structuredContent": {"page_errors": ["Uncaught TypeError"]}
+        },
+        "browser_network_requests": {
+            "structuredContent": {
+                "requests": [{"status": 503, "url": "http://127.0.0.1/api/data"}]
+            }
+        },
+    }
+    result = await _runner().run(
+        object(),
+        SimpleNamespace(capabilities=FakeCapabilityResolver(_capability())),
+        project_id="project-id",
+        autonomy_mode="C",
+    )
+    assert result["status"] == "FAIL"
+    assert result["console_errors"] == ["TypeError: missing handler"]
+    assert result["page_errors"] == ["Uncaught TypeError"]
+    assert result["failed_network_requests"] == ["HTTP 503 http://127.0.0.1/api/data"]
+    assert FakeClient.instances[-1].closed is True
+
+
+async def test_browser_qa_returns_unverified_when_browser_is_missing():
+    runner = BrowserQARunner(
+        Settings(
+            _env_file=None,
+            browser_qa_base_url="http://127.0.0.1:8000/",
+            browser_qa_browser_channel="msedge",
+        ),
+        client_factory=FakeClient,
+        browser_probe=lambda channel: False,
+    )
+    result = await runner.run(
+        object(),
+        SimpleNamespace(capabilities=FakeCapabilityResolver(_capability())),
+        project_id="project-id",
+        autonomy_mode="A",
+    )
+    assert result["status"] == "UNVERIFIED"
+    assert "not installed" in result["summary"]
+
+
+async def test_browser_qa_closes_mcp_even_when_tool_discovery_raises(monkeypatch):
+    monkeypatch.setenv("PLAYWRIGHT_TEST_TOKEN", "allowed-token")
+    FakeClient.instances = []
+    FakeClient.fail_list_tools = True
+    try:
+        with pytest.raises(RuntimeError, match="MCP protocol failure"):
+            await _runner().run(
+                object(),
+                SimpleNamespace(capabilities=FakeCapabilityResolver(_capability())),
+                project_id="project-id",
+                autonomy_mode="A",
+            )
+        assert FakeClient.instances[-1].closed is True
+    finally:
+        FakeClient.fail_list_tools = False
+        FakeClient.responses = {}
+
+
+async def test_browser_qa_cleanup_after_runtime_exception(monkeypatch):
+    monkeypatch.setenv("PLAYWRIGHT_TEST_TOKEN", "allowed-token")
+    FakeClient.instances = []
+    FakeClient.responses = {
+        "browser_snapshot": {"content": [{"type": "text", "text": "page"}]}
+    }
+    FakeClient.fail_tool_name = "browser_console_messages"
+    try:
+        with pytest.raises(RuntimeError, match="Browser action failed"):
+            await _runner().run(
+                object(),
+                SimpleNamespace(capabilities=FakeCapabilityResolver(_capability())),
+                project_id="project-id",
+                autonomy_mode="A",
+            )
+        client = FakeClient.instances[-1]
+        assert client.closed is True
+        assert any(
+            name == "browser_close" and kwargs.get("cleanup")
+            for name, _, kwargs in client.calls
+        )
+    finally:
+        FakeClient.fail_tool_name = None
+        FakeClient.responses = {}

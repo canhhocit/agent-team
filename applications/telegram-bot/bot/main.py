@@ -1,10 +1,19 @@
 import asyncio
 import logging
+
 import structlog
 from aiogram import Bot, Dispatcher
 
 from bot.config import get_settings
-from bot.handlers import admin, approvals, common, nlp_and_files, projects, tasks
+from bot.handlers import (
+    admin,
+    approvals,
+    capabilities,
+    common,
+    nlp_and_files,
+    projects,
+    tasks,
+)
 from bot.middlewares.allowlist import AllowlistMiddleware
 from bot.services.event_listener import listen_platform_events
 from bot.services.platform_client import PlatformClient
@@ -36,6 +45,7 @@ async def main() -> None:
     dp.include_router(tasks.router)
     dp.include_router(admin.router)
     dp.include_router(approvals.router)
+    dp.include_router(capabilities.router)
     dp.include_router(nlp_and_files.router)
 
     logger.info("telegram_bot_starting", allowed_users=len(settings.allowed_user_id_set))

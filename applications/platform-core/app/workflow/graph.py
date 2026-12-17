@@ -8,6 +8,7 @@ from langgraph.types import interrupt
 
 from app.core.config import get_settings
 from app.services.agent_runtime import AgentRuntime
+from app.services.browser_qa_runner import BrowserQARunner
 from app.services.execution_broker import (
     ExecutionBroker,
     TestExecutionBackend,
@@ -15,9 +16,35 @@ from app.services.execution_broker import (
 )
 from app.services.local_qa_runner import LocalSubprocessQARunner
 from app.workflow.state import SDLCState
-from app.workflow.teams import run_ba_team, run_dev_team, run_test_team
+from app.workflow.teams import (
+    analyze_ba_clarifications,
+    run_ba_team,
+    run_dev_team,
+    run_test_team,
+)
 
 QA_FEEDBACK_LIMIT = 1800
+FRONTEND_SUFFIXES = {".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte"}
+
+
+def _requires_browser_qa(state: SDLCState) -> bool:
+    if any(
+        re.search(r"(?:^|/)(?:web-ui|static|templates)(?:/|$)", path.replace("\\", "/"))
+        or any(path.casefold().endswith(suffix) for suffix in FRONTEND_SUFFIXES)
+        for path in state.get("changed_files", [])
+    ):
+        return True
+    acceptance = " ".join(
+        [
+            str(state.get("goal", "")),
+            str(state.get("srs_document", "")),
+            str(state.get("feature_list", "")),
+        ]
+    ).casefold()
+    return any(
+        term in acceptance
+        for term in ("browser", "e2e", "frontend", "front-end", "web ui", "responsive", "visual check")
+    )
 
 
 def _summarize_qa_failure(summary: str, logs: str) -> str:
@@ -93,6 +120,7 @@ def build_sdlc_graph(
             if settings.sandbox_mode == "local"
             else ExecutionBroker(settings=settings)
         )
+    browser_runner = BrowserQARunner()
 
     async def request_approval(
         state: SDLCState,
@@ -124,9 +152,45 @@ def build_sdlc_graph(
 
     async def ba_analysis_node(state: SDLCState) -> dict:
         async with db_factory() as db:
+            res = await analyze_ba_clarifications(state, runtime, db)
+            await db.commit()
+            return res
+
+    async def ba_clarification_node(state: SDLCState) -> dict:
+        clarification_round = int(state.get("clarification_round", 0))
+        max_rounds = int(state.get("max_clarification_rounds", 2))
+        answer = interrupt(
+            {
+                "action_type": "BA_CLARIFICATION_REQUIRED",
+                "requested_by_agent": "ba_requirement",
+                "task_id": state["task_id"],
+                "clarification_round": clarification_round + 1,
+                "clarification_questions": state.get("clarification_questions", [])[:5],
+            }
+        )
+        if isinstance(answer, dict):
+            answer = answer.get("answers", "")
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("BA clarification response must contain non-empty answers.")
+        return {
+            "clarification_round": min(clarification_round + 1, max_rounds),
+            "clarification_answers": answer.strip()[:4000],
+            "clarification_questions": [],
+        }
+
+    async def ba_finalize_node(state: SDLCState) -> dict:
+        async with db_factory() as db:
             res = await run_ba_team(state, runtime, db)
             await db.commit()
             return res
+
+    def route_after_ba_analysis(state: SDLCState) -> str:
+        questions = state.get("clarification_questions", [])
+        clarification_round = int(state.get("clarification_round", 0))
+        max_rounds = int(state.get("max_clarification_rounds", 2))
+        if questions and clarification_round < max_rounds:
+            return "ba_clarification"
+        return "ba_finalize"
 
     async def ba_approval_node(state: SDLCState) -> dict:
         return await request_approval(
@@ -152,7 +216,7 @@ def build_sdlc_graph(
 
     async def dev_node(state: SDLCState) -> dict:
         async with db_factory() as db:
-            res = await run_dev_team(state, runtime, db)
+            res = await run_dev_team(state, runtime, db, db_factory=db_factory)
             await db.commit()
             return res
 
@@ -176,6 +240,35 @@ def build_sdlc_graph(
     async def test_node(state: SDLCState) -> dict:
         async with db_factory() as db:
             res = await run_test_team(state, execution_backend, runtime, db)
+            if _requires_browser_qa(state):
+                browser_result = await browser_runner.run(
+                    db,
+                    runtime,
+                    project_id=state["project_id"],
+                    autonomy_mode=state.get("autonomy_mode", "A"),
+                )
+                if browser_result is not None:
+                    attempt = res.get("test_attempt", {})
+                    browser_summary = browser_result["summary"]
+                    attempt["browser_qa"] = browser_result
+                    attempt["summary"] = f"{attempt.get('summary', '')}\n{browser_summary}"[:800]
+                    attempt["logs"] = (
+                        f"{attempt.get('logs', '')}\n"
+                        f"Console errors: {browser_result['console_errors']}\n"
+                        f"Page errors: {browser_result['page_errors']}\n"
+                        f"Failed network requests: {browser_result['failed_network_requests']}"
+                    )[:1800]
+                    res["browser_qa"] = browser_result
+                    res["test_report"] = (
+                        f"{res.get('test_report', '')}\n{browser_summary}"
+                    )[:1800]
+                    if browser_result["status"] != TestStatus.PASS.value:
+                        res["quality_passed"] = False
+                        if browser_result["status"] == TestStatus.FAIL.value:
+                            res["test_status"] = TestStatus.FAIL.value
+                            res.setdefault("bugs", []).append(browser_summary)
+                        elif res["test_status"] == TestStatus.PASS.value:
+                            res["test_status"] = TestStatus.UNVERIFIED.value
             await db.commit()
         retry_count = int(state.get("retry_count", state.get("loop_count", 0)))
         max_retries = int(state.get("max_retries", state.get("max_loops", 3)))
@@ -228,6 +321,7 @@ def build_sdlc_graph(
                 "bugs": state.get("bugs", [])[:5],
                 "retry_count": state.get("retry_count", 0),
                 "retry_stop_reason": state.get("retry_stop_reason", ""),
+                "browser_qa": state.get("browser_qa", {}),
             },
         )
 
@@ -288,12 +382,15 @@ def build_sdlc_graph(
                 f"Task {state['task_id']} COMPLETED on branch {state.get('git_branch', 'N/A')}.\n"
                 f"SRS: {state.get('srs_path', 'N/A')}\n"
                 f"QA ({state.get('test_status', 'UNVERIFIED')}, {len(state.get('test_attempts', []))} attempt(s)): "
-                f"{state.get('test_report', '')[:400]}"
+                f"{state.get('test_report', '')[:400]}\n"
+                f"Browser QA: {state.get('browser_qa', {}).get('summary', 'not requested')}"
             ),
         }
 
     graph = StateGraph(SDLCState)
     graph.add_node("ba_analysis", ba_analysis_node)
+    graph.add_node("ba_clarification", ba_clarification_node)
+    graph.add_node("ba_finalize", ba_finalize_node)
     graph.add_node("ba_approval_gate", ba_approval_node)
     graph.add_node("dev_implementation", dev_node)
     graph.add_node("dev_approval_gate", dev_approval_node)
@@ -303,7 +400,13 @@ def build_sdlc_graph(
     graph.add_node("final_report", final_report_node)
 
     graph.add_edge(START, "ba_analysis")
-    graph.add_edge("ba_analysis", "ba_approval_gate")
+    graph.add_conditional_edges(
+        "ba_analysis",
+        route_after_ba_analysis,
+        {"ba_clarification": "ba_clarification", "ba_finalize": "ba_finalize"},
+    )
+    graph.add_edge("ba_clarification", "ba_finalize")
+    graph.add_edge("ba_finalize", "ba_approval_gate")
     graph.add_conditional_edges(
         "ba_approval_gate",
         route_after_approval,

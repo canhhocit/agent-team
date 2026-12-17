@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 import uuid
 from pathlib import Path
@@ -8,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.enums import PermissionTier
 from app.services.agent_runtime import AgentRuntime
 from app.services.execution_broker import TestExecutionBackend, TestStatus
+from app.services.external_docs import load_external_docs_context
 from app.services.git_manager import GitWorkspaceManager
 from app.services.patch_service import (
     PatchApplyError,
@@ -18,6 +20,80 @@ from app.services.patch_service import (
 from app.services.repo_context import build_repo_context
 from app.services.workspace import ensure_project_workspace
 from app.workflow.state import SDLCState
+
+
+async def analyze_ba_clarifications(
+    state: SDLCState,
+    runtime: AgentRuntime,
+    db: AsyncSession,
+) -> dict:
+    project_id = uuid.UUID(state["project_id"])
+    task_id = uuid.UUID(state["task_id"])
+    workflow_run_id = uuid.UUID(state["workflow_run_id"])
+    goal = state["goal"]
+    source_dir = Path(ensure_project_workspace(state["project_code"])) / "source"
+    repo_context, external_docs = await asyncio.gather(
+        asyncio.to_thread(build_repo_context, source_dir, goal),
+        load_external_docs_context(
+            db,
+            runtime,
+            project_id=state["project_id"],
+            prompt=goal,
+        ),
+    )
+    response = await runtime.run_agent(
+        db,
+        agent_code="ba_requirement",
+        project_id=project_id,
+        task_id=task_id,
+        workflow_run_id=workflow_run_id,
+        prompt=(
+            "Check only for material ambiguity, contradiction, or missing decisions that block "
+            "a useful implementation. Do not ask cosmetic or inferable questions. Return exactly "
+            'one JSON object: {"clarification_questions": ["short question"]}. Use an empty array '
+            "when the request is sufficiently clear.\n\n"
+            f"[User request]\n{goal}\n\n"
+            f"[Repository context]\n{repo_context[:5000]}\n\n"
+            f"[External document context]\n{external_docs[:12000]}"
+        ),
+    )
+    content = response["content"].strip()
+    content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.IGNORECASE).strip()
+    try:
+        analysis = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise ValueError("BA clarification analysis must be valid JSON.") from exc
+    questions = analysis.get("clarification_questions", [])
+    if not isinstance(questions, list) or not all(isinstance(item, str) for item in questions):
+        raise ValueError("BA clarification_questions must be a list of strings.")
+    normalized_questions = [item.strip()[:400] for item in questions if item.strip()][:5]
+    return {
+        "external_docs_context": external_docs,
+        "clarification_questions": normalized_questions,
+    }
+
+
+def _extract_feature_list(srs: str) -> list[dict]:
+    features: list[dict] = []
+    current: dict | None = None
+    for line in srs.splitlines():
+        feature_match = re.match(
+            r"\s*[-*]\s*(?:Feature|Chức năng)\s*:\s*(.+)",
+            line,
+            re.IGNORECASE,
+        )
+        if feature_match:
+            current = {"name": feature_match.group(1).strip()[:200], "acceptance_criteria": []}
+            features.append(current)
+            continue
+        criteria_match = re.match(
+            r"\s*[-*]\s*(?:Acceptance criteria|Tiêu chí chấp nhận)\s*:\s*(.+)",
+            line,
+            re.IGNORECASE,
+        )
+        if criteria_match and current is not None:
+            current["acceptance_criteria"].append(criteria_match.group(1).strip()[:300])
+    return features[:50]
 
 
 def _correction_agent_for_patch_error(
@@ -88,6 +164,56 @@ def classify_task_complexity(goal: str) -> str:
     return "MEDIUM"
 
 
+async def _run_parallel_dev_agents(
+    runtime: AgentRuntime,
+    db: AsyncSession,
+    *,
+    db_factory,
+    project_id: uuid.UUID,
+    task_id: uuid.UUID,
+    workflow_run_id: uuid.UUID,
+    backend_prompt: str,
+    frontend_prompt: str,
+) -> tuple[dict, dict]:
+    async def run_agent(agent_code: str, prompt: str) -> dict:
+        if db_factory is None:
+            return await runtime.run_agent(
+                db,
+                agent_code=agent_code,
+                project_id=project_id,
+                task_id=task_id,
+                workflow_run_id=workflow_run_id,
+                prompt=prompt,
+            )
+        async with db_factory() as agent_db:
+            result = await runtime.run_agent(
+                agent_db,
+                agent_code=agent_code,
+                project_id=project_id,
+                task_id=task_id,
+                workflow_run_id=workflow_run_id,
+                prompt=prompt,
+                commit_execution_before_call=True,
+            )
+            await agent_db.commit()
+            return result
+
+    if db_factory is None:
+        backend = await run_agent("dev_backend", backend_prompt)
+        frontend = await run_agent("dev_frontend", frontend_prompt)
+        return backend, frontend
+
+    results = await asyncio.gather(
+        run_agent("dev_backend", backend_prompt),
+        run_agent("dev_frontend", frontend_prompt),
+        return_exceptions=True,
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return results[0], results[1]
+
+
 def _extract_code_block(text: str, lang: str = "html") -> str | None:
     pattern = rf"```{lang}\s*\n(.*?)```"
     m = re.search(pattern, text, re.DOTALL | re.IGNORECASE)
@@ -136,6 +262,25 @@ async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession)
         "\n\n[Lightweight repository map and relevant source snippets]\n"
         f"{repo_context}"
     )
+    external_docs_context = state.get("external_docs_context", "")
+    external_docs_section = (
+        f"\n\n[External Google Docs/Sheets context]\n{external_docs_context}"
+        if external_docs_context
+        else ""
+    )
+    clarification_answers = state.get("clarification_answers")
+    clarification_section = (
+        f"\n\n[User answers to BA clarification questions]\n{clarification_answers}"
+        if clarification_answers
+        else ""
+    )
+    pending_questions = state.get("clarification_questions", [])
+    if not clarification_answers and pending_questions:
+        clarification_section = (
+            "\n\n[Open questions not answered within the configured clarification rounds]\n"
+            + "\n".join(f"- {question}" for question in pending_questions[:5])
+        )
+    ba_context = repo_context_section + external_docs_section + clarification_section
 
     ba_notes: dict[str, str] = {}
 
@@ -143,32 +288,36 @@ async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession)
         srs = await runtime.run_agent(
             db, agent_code="ba_lead", project_id=pid, task_id=tid, workflow_run_id=wid,
             prompt=(
-                f"Write a brief, actionable 1-page spec (sections, UI, colors, interactions) for:\n"
-                f"{goal}{repo_context_section}"
+                f"Write a brief, actionable 1-page SRS with a Feature List and acceptance criteria "
+                f"for each feature (sections, UI, colors, interactions):\n{goal}{ba_context}"
             ),
         )
     elif complexity == "MEDIUM":
         req = await runtime.run_agent(
             db, agent_code="ba_requirement", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=f"Extract functional requirements and API endpoints for:\n{goal}{repo_context_section}",
+            prompt=f"Extract functional requirements, API endpoints, features, and acceptance criteria for:\n{goal}{ba_context}",
         )
         ba_notes["requirement"] = req["content"][:500]
         srs = await runtime.run_agent(
             db, agent_code="ba_lead", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=f"Goal: {goal}\n\n[Requirements]\n{req['content']}\n\nSynthesize a concise SRS in Markdown.",
+            prompt=(
+                f"Goal: {goal}\n\n[Requirements]\n{req['content']}{ba_context}\n\n"
+                "Synthesize a concise SRS in Markdown. Include a Feature List with explicit "
+                "acceptance criteria for each feature."
+            ),
         )
     else:
         req = await runtime.run_agent(
             db, agent_code="ba_requirement", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=f"Analyze functional requirements and user stories for:\n{goal}{repo_context_section}",
+            prompt=f"Analyze functional requirements, features, user stories, and acceptance criteria for:\n{goal}{ba_context}",
         )
         sys_an = await runtime.run_agent(
             db, agent_code="ba_system", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=f"Define API contracts and data model outline for:\n{goal}",
+            prompt=f"Define API contracts and data model outline for:\n{goal}{external_docs_section}{clarification_section}",
         )
         sec_an = await runtime.run_agent(
             db, agent_code="ba_security", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=f"Identify auth, RBAC, and security threats for:\n{goal}",
+            prompt=f"Identify auth, RBAC, and security threats for:\n{goal}{external_docs_section}{clarification_section}",
         )
         ba_notes = {
             "requirement": req["content"][:500],
@@ -180,7 +329,8 @@ async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession)
             prompt=(
                 f"Goal: {goal}\n\n[Requirements]\n{req['content']}\n\n"
                 f"[System]\n{sys_an['content']}\n\n[Security]\n{sec_an['content']}\n\n"
-                "Synthesize a concise, structured SRS in Markdown."
+                f"{ba_context}\nSynthesize a concise, structured SRS in Markdown. Include "
+                "a Feature List with explicit acceptance criteria for each feature."
             ),
         )
 
@@ -198,10 +348,17 @@ async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession)
         "ba_notes": ba_notes,
         "srs_summary": srs["content"][:1500],
         "srs_path": str(srs_file),
+        "srs_document": srs["content"],
+        "feature_list": _extract_feature_list(srs["content"]),
     }
 
 
-async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession) -> dict:
+async def run_dev_team(
+    state: SDLCState,
+    runtime: AgentRuntime,
+    db: AsyncSession,
+    db_factory=None,
+) -> dict:
     """Phase 8: DEV Team scales from 1 agent (SMALL) to 4 agents (LARGE)."""
     pid = uuid.UUID(state["project_id"])
     tid = uuid.UUID(state["task_id"])
@@ -259,6 +416,7 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
             db, agent_code="dev_architect", project_id=pid, task_id=tid, workflow_run_id=wid,
             prompt=f"Design architecture for:\n{spec_ctx}{repo_context_section}{bugs_context}",
         )
+        await db.commit()
         arch_summary = arch["content"][:1000]
         stack_context = f"{state['goal']}\n{arch['content']}".lower()
         test_guidance = ""
@@ -268,27 +426,31 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
                 "with requires-python >=3.11, declare only dependencies available in the prebuilt "
                 "FastAPI test image, and include pytest tests under tests/test_*.py."
             )
-        be = await runtime.run_agent(
-            db, agent_code="dev_backend", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=(
-                f"Implement the backend on branch {branch} based on:\n{arch['content']}"
-                f"{repo_context_section}{bugs_context}{patch_guidance}\n"
-                "Return each complete source or test file as a fenced block in this exact format:\n"
-                "```file path=relative/path\nfile contents\n```\n"
-                f"Use only paths inside the project source directory. Include tests when appropriate.{test_guidance}"
-            ),
+        backend_prompt = (
+            f"Implement the backend on branch {branch} based on:\n{arch['content']}"
+            f"{repo_context_section}{bugs_context}{patch_guidance}\n"
+            "Return each complete source or test file as a fenced block in this exact format:\n"
+            "```file path=relative/path\nfile contents\n```\n"
+            f"Use only paths inside the project source directory. Include tests when appropriate.{test_guidance}"
+        )
+        frontend_prompt = (
+            f"Implement the frontend on branch {branch} based on:\n{arch['content']}"
+            f"{repo_context_section}{bugs_context}{patch_guidance}\n"
+            "Return each complete frontend source or test file as a fenced block in this exact format:\n"
+            "```file path=relative/path\nfile contents\n```\n"
+            "Use only paths inside the project source directory."
+        )
+        be, fe = await _run_parallel_dev_agents(
+            runtime,
+            db,
+            db_factory=db_factory,
+            project_id=pid,
+            task_id=tid,
+            workflow_run_id=wid,
+            backend_prompt=backend_prompt,
+            frontend_prompt=frontend_prompt,
         )
         be_summary = be["content"][:600]
-        fe = await runtime.run_agent(
-            db, agent_code="dev_frontend", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=(
-                f"Implement the frontend on branch {branch} based on:\n{arch['content']}"
-                f"{repo_context_section}{bugs_context}{patch_guidance}\n"
-                "Return each complete frontend source or test file as a fenced block in this exact format:\n"
-                "```file path=relative/path\nfile contents\n```\n"
-                "Use only paths inside the project source directory."
-            ),
-        )
         if complexity == "LARGE":
             rev = await runtime.run_agent(
                 db, agent_code="dev_code_reviewer", project_id=pid, task_id=tid, workflow_run_id=wid,
@@ -418,6 +580,7 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
 
     return {
         "git_branch": branch,
+        "changed_files": written_files,
         "arch_summary": arch_summary,
         "dev_changes": f"Files: {', '.join(written_files)}\nBE: {be_summary}\nFE: {fe['content'][:600]}",
         "review_notes": review_notes,

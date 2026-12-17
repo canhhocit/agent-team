@@ -604,3 +604,47 @@ html, body {
   .approvals-grid { grid-template-columns: minmax(0, 1fr); }
   .approval-review { grid-template-columns: minmax(0, 1fr); }
 }
+
+.capabilities-layout { gap: 12px; }
+.capability-install-form { display: flex; flex-direction: column; gap: 8px; }
+.capability-source-row { display: flex; gap: 8px; }
+.capability-source-row .text-input { flex: 1; min-width: 0; }
+.capability-preview, .capability-card {
+  padding: 14px;
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.55);
+}
+.capability-preview { display: flex; flex-direction: column; gap: 10px; }
+.capability-preview h3 { margin: 4px 0; font-size: 15px; }
+.capability-preview p { color: var(--text-secondary); font-size: 12px; line-height: 1.5; }
+.capability-preview code { color: var(--cyan); font-family: var(--font-mono); font-size: 11px; }
+.capability-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.capability-list { display: flex; flex-direction: column; gap: 10px; }
+.capability-card { display: flex; flex-direction: column; gap: 10px; }
+.capability-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.capability-heading strong { font-size: 14px; }
+.capability-kind {
+  margin-left: 8px; padding: 2px 6px; border-radius: 99px;
+  border: 1px solid rgba(56, 189, 248, 0.3); color: var(--cyan);
+  font: 10px var(--font-mono);
+}
+.capability-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+.capability-toggle, .capability-role {
+  display: inline-flex; align-items: center; gap: 7px;
+  min-height: 36px; color: var(--text-secondary); font-size: 12px;
+}
+.capability-toggle input, .capability-role input { accent-color: var(--cyan); }
+.capability-roles { display: flex; flex-direction: column; gap: 2px; }
+.capability-role-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.capability-role { min-height: 30px; }
+.capability-meta { padding-top: 8px; border-top: 1px solid var(--glass-border); }
+.capability-role input:focus-visible, .capability-toggle input:focus-visible,
+.capability-source-row .btn:focus-visible, .capability-actions .btn:focus-visible {
+  outline: 2px solid var(--cyan); outline-offset: 3px;
+}
+
+@media (max-width: 700px) {
+  .capability-source-row { flex-direction: column; }
+  .capability-controls { align-items: flex-start; }
+}

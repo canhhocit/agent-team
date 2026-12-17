@@ -12,6 +12,8 @@ const state = {
   agents: [],
   approvals: [],
   approvalDiffs: {},
+  capabilities: [],
+  capabilityPreview: null,
   files: [],
   currentFile: null,
   previewHtml: false,
@@ -42,6 +44,7 @@ async function api(path, options = {}) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail || "API error");
   }
+  if (res.status === 204) return null;
   return res.json();
 }
 
@@ -146,6 +149,219 @@ async function loadProjects() {
   sel.value = state.activeProjectCode;
   localStorage.setItem("aiteam_active_project", state.activeProjectCode);
   syncModeUI();
+}
+
+function activeProjectId() {
+  return state.projects.find((project) => project.code === state.activeProjectCode)?.id || "";
+}
+
+async function loadCapabilities() {
+  const projectId = activeProjectId();
+  const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+  state.capabilities = await api(`/capabilities${query}`);
+  $("capabilityScopeLabel").textContent = state.activeProjectCode
+    ? `GLOBAL + PROJECT / ${state.activeProjectCode}`
+    : "GLOBAL CAPABILITIES";
+  renderCapabilities();
+}
+
+function renderCapabilityRoles(capability, roles, scope) {
+  const labels = { ba: "BA", dev: "DEV", qa: "QA" };
+  return Object.entries(labels)
+    .map(
+      ([role, label]) => `
+        <label class="capability-role">
+          <input type="checkbox" data-capability-role="${scope}" data-role="${role}" data-id="${capability.id}" ${roles.includes(role) ? "checked" : ""} />
+          <span>${label}</span>
+        </label>`
+    )
+    .join("");
+}
+
+function renderCapabilities() {
+  const list = $("capabilityList");
+  if (!state.capabilities.length) {
+    list.innerHTML = `<div class="empty-state">Chưa cài Skills hoặc MCP. Dán URL để xem Preview.</div>`;
+    return;
+  }
+  const hasProject = Boolean(activeProjectId());
+  list.innerHTML = state.capabilities
+    .map(
+      (capability) => `
+        <article class="capability-card">
+          <div class="capability-heading">
+            <div>
+              <strong>${escapeHtml(capability.name)}</strong>
+              <span class="capability-kind">${escapeHtml(capability.kind.toUpperCase())}</span>
+              <div class="brand-sub">${escapeHtml(capability.description || "")}</div>
+            </div>
+            <button type="button" class="btn btn-danger btn-sm" data-capability-delete="${capability.id}">Gỡ</button>
+          </div>
+          <div class="capability-controls">
+            <label class="capability-toggle">
+              <input type="checkbox" data-capability-global="${capability.id}" ${capability.global_enabled ? "checked" : ""} />
+              <span>Global</span>
+            </label>
+            <div class="capability-roles" aria-label="Global roles">
+              <span class="mono-label">GLOBAL ROLES</span>
+              <div class="capability-role-list">${renderCapabilityRoles(capability, capability.default_roles || [], "global")}</div>
+            </div>
+            ${
+              hasProject
+                ? `<label class="capability-toggle">
+                    <input type="checkbox" data-capability-project="${capability.id}" ${capability.enabled ? "checked" : ""} />
+                    <span>Project (${escapeHtml(state.activeProjectCode)})</span>
+                  </label>
+                  <div class="capability-roles" aria-label="Project roles">
+                    <span class="mono-label">PROJECT ROLES</span>
+                    <div class="capability-role-list">${renderCapabilityRoles(capability, capability.roles || [], "project")}</div>
+                  </div>`
+                : ""
+            }
+          </div>
+          <div class="capability-meta mono-label">${escapeHtml(capability.trust_level)} · ${escapeHtml(capability.slug)}</div>
+        </article>`
+    )
+    .join("");
+
+  list.querySelectorAll("[data-capability-global]").forEach((input) => {
+    input.addEventListener("change", async () => {
+      try {
+        await api(`/capabilities/${input.dataset.capabilityGlobal}`, {
+          method: "PATCH",
+          body: JSON.stringify({ global_enabled: input.checked }),
+        });
+        await loadCapabilities();
+      } catch (error) {
+        toast(error.message, true);
+      }
+    });
+  });
+  list.querySelectorAll('[data-capability-role="global"]').forEach((input) => {
+    input.addEventListener("change", async () => {
+      const card = input.closest(".capability-card");
+      const roles = [...card.querySelectorAll('[data-capability-role="global"]:checked')].map((item) => item.dataset.role);
+      if (!roles.length) {
+        input.checked = true;
+        return toast("Hãy chọn ít nhất một role.", true);
+      }
+      try {
+        await api(`/capabilities/${input.dataset.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ default_roles: roles }),
+        });
+        await loadCapabilities();
+      } catch (error) {
+        toast(error.message, true);
+      }
+    });
+  });
+  list.querySelectorAll("[data-capability-project]").forEach((input) => {
+    input.addEventListener("change", async () => {
+      const capability = state.capabilities.find((item) => item.id === input.dataset.capabilityProject);
+      try {
+        await api(`/projects/${activeProjectId()}/capabilities/${capability.id}`, {
+          method: "PUT",
+          body: JSON.stringify({ enabled: input.checked, roles: capability.roles || [] }),
+        });
+        await loadCapabilities();
+      } catch (error) {
+        toast(error.message, true);
+      }
+    });
+  });
+  list.querySelectorAll('[data-capability-role="project"]').forEach((input) => {
+    input.addEventListener("change", async () => {
+      const card = input.closest(".capability-card");
+      const capability = state.capabilities.find((item) => item.id === input.dataset.id);
+      const roles = [...card.querySelectorAll('[data-capability-role="project"]:checked')].map((item) => item.dataset.role);
+      if (!roles.length) {
+        input.checked = true;
+        return toast("Hãy chọn ít nhất một role.", true);
+      }
+      try {
+        await api(`/projects/${activeProjectId()}/capabilities/${capability.id}`, {
+          method: "PUT",
+          body: JSON.stringify({ enabled: capability.enabled, roles }),
+        });
+        await loadCapabilities();
+      } catch (error) {
+        toast(error.message, true);
+      }
+    });
+  });
+  list.querySelectorAll("[data-capability-delete]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      if (!window.confirm("Gỡ capability và cấu hình đã cài?")) return;
+      try {
+        await api(`/capabilities/${button.dataset.capabilityDelete}`, { method: "DELETE" });
+        await loadCapabilities();
+      } catch (error) {
+        toast(error.message, true);
+      }
+    });
+  });
+}
+
+function renderCapabilityPreview(preview) {
+  state.capabilityPreview = preview;
+  const box = $("capabilityPreview");
+  const roleOptions = (preview.roles || [])
+    .map(
+      (role) => `
+        <label class="capability-role">
+          <input type="checkbox" data-preview-role="${escapeHtml(role)}" checked />
+          <span>${escapeHtml(role.toUpperCase())}</span>
+        </label>`
+    )
+    .join("");
+  box.innerHTML = `
+    <div class="capability-heading">
+      <div>
+        <span class="mono-label">PREVIEW / ${escapeHtml(preview.kind.toUpperCase())}</span>
+        <h3>${escapeHtml(preview.name)}</h3>
+        <p>${escapeHtml(preview.description || "")}</p>
+        <code>${escapeHtml(preview.slug)}</code>
+      </div>
+    </div>
+    <p class="brand-sub">${preview.kind === "mcp" ? "Cài đặt chỉ lưu cấu hình; không chạy lệnh MCP." : "Skill chỉ được nạp khi role và ngữ cảnh phù hợp."}</p>
+    <div class="capability-role-list">${roleOptions}</div>
+    <label class="capability-toggle">
+      <input id="previewGlobalEnabled" type="checkbox" />
+      <span>Bật cho mọi project (Global)</span>
+    </label>
+    <div class="capability-actions">
+      <button type="button" class="btn btn-ghost btn-sm" id="cancelCapabilityPreview">Hủy</button>
+      <button type="button" class="btn btn-primary btn-sm" id="confirmCapabilityInstall">Xác nhận cài</button>
+    </div>`;
+  box.classList.remove("hidden");
+  $("cancelCapabilityPreview").addEventListener("click", () => {
+    state.capabilityPreview = null;
+    box.classList.add("hidden");
+    box.replaceChildren();
+  });
+  $("confirmCapabilityInstall").addEventListener("click", async () => {
+    const roles = [...box.querySelectorAll("[data-preview-role]:checked")].map((input) => input.dataset.previewRole);
+    if (!roles.length) return toast("Hãy chọn ít nhất một role.", true);
+    try {
+      await api("/capabilities/confirm-install", {
+        method: "POST",
+        body: JSON.stringify({
+          preview_token: preview.preview_token,
+          roles,
+          global_enabled: $("previewGlobalEnabled").checked,
+          project_id: activeProjectId() || null,
+        }),
+      });
+      state.capabilityPreview = null;
+      box.classList.add("hidden");
+      box.replaceChildren();
+      toast(`Đã cài ${preview.name}`);
+      await loadCapabilities();
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
 }
 
 function syncModeUI() {
@@ -319,7 +535,13 @@ function renderDiffLines(diff) {
 function renderApprovalReview(approval, diff) {
   const action = approval.action_type;
   const qaStatus = approval.payload?.test_status || "";
-  const qaReport = approval.payload?.test_report || "";
+  const browserQA = approval.payload?.browser_qa;
+  const browserSummary = browserQA
+    ? `\n\nBrowser QA (${browserQA.status || "UNKNOWN"}): ${browserQA.summary || ""}\n` +
+      `Console: ${(browserQA.console_errors || []).length}, Page: ${(browserQA.page_errors || []).length}, ` +
+      `Network: ${(browserQA.failed_network_requests || []).length}`
+    : "";
+  const qaReport = `${approval.payload?.test_report || ""}${browserSummary}`;
   const qaFallback =
     action === "BA_SRS_APPROVAL"
       ? "QA sẽ chạy sau khi SRS được duyệt và DEV hoàn tất."
@@ -375,8 +597,12 @@ async function loadApprovals() {
     return;
   }
   const cards = await Promise.all(state.approvals.map(async (ap) => {
-        const diff = await loadApprovalDiff(ap);
+        const isClarification = ap.action_type === "BA_CLARIFICATION_REQUIRED";
+        const diff = isClarification ? null : await loadApprovalDiff(ap);
         const preview =
+          (isClarification && ap.payload?.clarification_questions?.length
+            ? ap.payload.clarification_questions.map((question, index) => `${index + 1}. ${question}`).join("\n")
+            : "") ||
           ap.payload?.srs_summary ||
           ap.payload?.dev_summary ||
           (!ap.payload?.test_report && JSON.stringify(ap.payload, null, 2)) ||
@@ -390,10 +616,20 @@ async function loadApprovals() {
       <div class="mono-label">Yêu cầu bởi: ${escapeHtml(ap.requested_by_agent)}</div>
       ${preview ? `<div class="approval-preview">${escapeHtml(preview)}</div>` : ""}
       ${renderApprovalReview(ap, diff)}
-      <div class="approval-actions">
-        <button class="btn btn-danger btn-sm" data-decide="REJECTED" data-id="${ap.id}">Từ chối</button>
-        <button class="btn btn-emerald btn-sm" data-decide="APPROVED" data-id="${ap.id}">Phê duyệt</button>
-      </div>
+      ${
+        isClarification
+          ? `<label class="env-field">
+              <span class="mono-label">CÂU TRẢ LỜI CỦA BẠN</span>
+              <textarea class="textarea-input" rows="3" data-clarification-answer="${ap.id}" aria-label="Trả lời câu hỏi BA"></textarea>
+            </label>
+            <div class="approval-actions">
+              <button class="btn btn-primary btn-sm" data-clarify-id="${ap.id}" data-task-id="${ap.task_id}">Gửi trả lời</button>
+            </div>`
+          : `<div class="approval-actions">
+              <button class="btn btn-danger btn-sm" data-decide="REJECTED" data-id="${ap.id}">Từ chối</button>
+              <button class="btn btn-emerald btn-sm" data-decide="APPROVED" data-id="${ap.id}">Phê duyệt</button>
+            </div>`
+      }
     </div>`;
       }));
   box.innerHTML = cards.join("");
@@ -408,6 +644,24 @@ async function loadApprovals() {
       if (approval) invalidateApprovalDiffs(approval.task_id, approval.id);
       toast(`Đã ${btn.dataset.decide === "APPROVED" ? "phê duyệt" : "từ chối"}`);
       await Promise.all([loadApprovals(), loadTasks()]);
+    });
+  });
+  box.querySelectorAll("[data-clarify-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const answerInput = box.querySelector(`[data-clarification-answer="${btn.dataset.clarifyId}"]`);
+      const answers = answerInput.value.trim();
+      if (!answers) return toast("Hãy nhập câu trả lời trước.", true);
+      try {
+        await api(`/tasks/${btn.dataset.taskId}/clarify`, {
+          method: "POST",
+          body: JSON.stringify({ answers, actor_id: 1 }),
+        });
+        invalidateApprovalDiffs(btn.dataset.taskId, btn.dataset.clarifyId);
+        toast("Đã gửi câu trả lời cho BA.");
+        await Promise.all([loadApprovals(), loadTasks()]);
+      } catch (error) {
+        toast(error.message, true);
+      }
     });
   });
 }
@@ -616,7 +870,7 @@ async function saveEnvConfig() {
 /* ---------------- Bootstrap & Events ---------------- */
 async function refreshAll() {
   await loadProjects();
-  await Promise.all([loadTasks(), loadApprovals(), loadMetrics(), loadWorkspaceFiles(), loadAgentsAndModels(), loadLogs(), loadEnvConfig()]);
+  await Promise.all([loadTasks(), loadApprovals(), loadMetrics(), loadWorkspaceFiles(), loadAgentsAndModels(), loadLogs(), loadEnvConfig(), loadCapabilities()]);
 }
 
 function bindEvents() {
@@ -634,7 +888,7 @@ function bindEvents() {
     state.selectedTaskId = null;
     localStorage.setItem("aiteam_active_project", state.activeProjectCode);
     syncModeUI();
-    await Promise.all([loadTasks(), loadWorkspaceFiles(), loadLogs()]);
+    await Promise.all([loadTasks(), loadWorkspaceFiles(), loadLogs(), loadCapabilities()]);
   });
 
   document.querySelectorAll("#modeSwitcher .seg-btn").forEach((btn) => {
@@ -702,12 +956,25 @@ function bindEvents() {
   });
 
   $("btnRefreshTasks").addEventListener("click", loadTasks);
+  $("btnRefreshCapabilities").addEventListener("click", () => loadCapabilities().catch((err) => toast(err.message, true)));
   $("btnRefreshApprovals").addEventListener("click", loadApprovals);
   $("btnRefreshFiles").addEventListener("click", loadWorkspaceFiles);
   $("btnRefreshAgents").addEventListener("click", loadAgentsAndModels);
   $("btnRefreshLogs").addEventListener("click", loadLogs);
   $("btnReloadEnv").addEventListener("click", loadEnvConfig);
   $("btnSaveEnv").addEventListener("click", () => saveEnvConfig().catch((err) => toast(err.message, true)));
+  $("capabilityInstallForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      const preview = await api("/capabilities/preview-install", {
+        method: "POST",
+        body: JSON.stringify({ source_url: $("capabilitySourceUrl").value.trim() }),
+      });
+      renderCapabilityPreview(preview);
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
 
   $("btnTokenModal").addEventListener("click", openTokenModal);
   $("closeTokenModal").addEventListener("click", closeTokenModal);
