@@ -3,9 +3,11 @@ import uuid
 from pathlib import Path
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.enums import PermissionTier
 from app.services.agent_runtime import AgentRuntime
 from app.services.git_manager import GitWorkspaceManager
 from app.services.workspace import ensure_project_workspace
+from app.services.workspace_tools import write_workspace_files
 from app.workflow.state import SDLCState
 
 
@@ -41,6 +43,17 @@ def _extract_code_block(text: str, lang: str = "html") -> str | None:
         return m.group(1).strip()
     m_any = re.search(r"```[a-zA-Z0-9_-]*\s*\n(.*?)```", text, re.DOTALL)
     return m_any.group(1).strip() if m_any else None
+
+
+def _extract_file_blocks(text: str) -> dict[str, str]:
+    pattern = r"```file\s+path=(.+?)\s*\n(.*?)```"
+    files: dict[str, str] = {}
+    for match in re.finditer(pattern, text, re.DOTALL | re.IGNORECASE):
+        path = match.group(1).strip().strip("\"'")
+        if path in files:
+            raise ValueError(f"Agent returned duplicate file path: {path}")
+        files[path] = match.group(2).strip() + "\n"
+    return files
 
 
 async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession) -> dict:
@@ -95,6 +108,11 @@ async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession)
             ),
         )
 
+    await runtime.require_permission(
+        db,
+        agent_code="ba_lead",
+        required_tier=PermissionTier.WRITE_WORKSPACE,
+    )
     ws_dir = ensure_project_workspace(state["project_code"])
     docs_dir = Path(ws_dir) / "documents"
     docs_dir.mkdir(parents=True, exist_ok=True)
@@ -115,6 +133,11 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
     wid = uuid.UUID(state["workflow_run_id"])
     complexity = state.get("complexity", "MEDIUM")
 
+    await runtime.require_permission(
+        db,
+        agent_code="dev_lead",
+        required_tier=PermissionTier.GIT_COMMIT,
+    )
     ws_dir = ensure_project_workspace(state["project_code"])
     source_dir = Path(ws_dir) / "source"
     git_mgr = GitWorkspaceManager(source_dir)
@@ -145,14 +168,21 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
         arch_summary = arch["content"][:1000]
         be = await runtime.run_agent(
             db, agent_code="dev_backend", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=f"Implement backend code on branch {branch} based on:\n{arch['content']}{bugs_context}",
+            prompt=(
+                f"Implement the backend on branch {branch} based on:\n{arch['content']}{bugs_context}\n"
+                "Return each complete source or test file as a fenced block in this exact format:\n"
+                "```file path=relative/path\nfile contents\n```\n"
+                "Use only paths inside the project source directory. Include tests when appropriate."
+            ),
         )
         be_summary = be["content"][:600]
         fe = await runtime.run_agent(
             db, agent_code="dev_frontend", project_id=pid, task_id=tid, workflow_run_id=wid,
             prompt=(
-                f"Implement the frontend as a single self-contained HTML file (with inline CSS/JS) "
-                f"inside a ```html code block on branch {branch} based on:\n{arch['content']}{bugs_context}"
+                f"Implement the frontend on branch {branch} based on:\n{arch['content']}{bugs_context}\n"
+                "Return each complete frontend source or test file as a fenced block in this exact format:\n"
+                "```file path=relative/path\nfile contents\n```\n"
+                "Use only paths inside the project source directory."
             ),
         )
         if complexity == "LARGE":
@@ -162,18 +192,59 @@ async def run_dev_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession
             )
             review_notes = rev["content"][:800]
 
-    html_code = _extract_code_block(fe["content"], "html")
-    if html_code and ("<html" in html_code.lower() or "<!doctype" in html_code.lower()):
-        index_file = source_dir / "index.html"
-        index_file.write_text(html_code, encoding="utf-8")
-        git_mgr._run(["add", "index.html"])
-        if git_mgr._run(["status", "--porcelain"]):
-            git_mgr._run(["commit", "-m", f"feat: update frontend for task {state['task_id'][:8]}"])
+    backend_files: dict[str, str] = {}
+    frontend_files: dict[str, str] = {}
+    if complexity == "SMALL":
+        html_code = _extract_code_block(fe["content"], "html")
+        if html_code and ("<html" in html_code.lower() or "<!doctype" in html_code.lower()):
+            frontend_files["index.html"] = html_code
+    else:
+        backend_files = _extract_file_blocks(be["content"])
+        frontend_files = _extract_file_blocks(fe["content"])
+        if not frontend_files:
+            html_code = _extract_code_block(fe["content"], "html")
+            if html_code and ("<html" in html_code.lower() or "<!doctype" in html_code.lower()):
+                frontend_files["index.html"] = html_code
+        if not backend_files:
+            raise ValueError("Backend agent did not return any valid project files")
+        if not frontend_files:
+            raise ValueError("Frontend agent did not return any valid project files")
+
+    output_files: dict[str, str] = {}
+    if complexity != "SMALL":
+        duplicate_paths = backend_files.keys() & frontend_files.keys()
+        if duplicate_paths:
+            raise ValueError(f"DEV agents returned duplicate files: {', '.join(sorted(duplicate_paths))}")
+        output_files.update(backend_files)
+    output_files.update(frontend_files)
+
+    if frontend_files:
+        await runtime.require_permission(
+            db,
+            agent_code="dev_frontend",
+            required_tier=PermissionTier.WRITE_WORKSPACE,
+        )
+    if backend_files:
+        await runtime.require_permission(
+            db,
+            agent_code="dev_backend",
+            required_tier=PermissionTier.WRITE_WORKSPACE,
+        )
+
+    written_files = write_workspace_files(source_dir, output_files)
+    await runtime.require_permission(
+        db,
+        agent_code="dev_lead",
+        required_tier=PermissionTier.GIT_COMMIT,
+    )
+    git_mgr._run(["add", "--", *written_files])
+    if git_mgr._run(["status", "--porcelain"]):
+        git_mgr._run(["commit", "-m", f"feat: update project for task {state['task_id'][:8]}"])
 
     return {
         "git_branch": branch,
         "arch_summary": arch_summary,
-        "dev_changes": f"BE: {be_summary}\nFE: {fe['content'][:600]}",
+        "dev_changes": f"Files: {', '.join(written_files)}\nBE: {be_summary}\nFE: {fe['content'][:600]}",
         "review_notes": review_notes,
     }
 

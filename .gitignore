@@ -17,6 +17,7 @@ data/
 # Python
 __pycache__/
 *.py[cod]
+*.egg-info/
 .venv/
 .venv-lite/
 .pytest_cache/

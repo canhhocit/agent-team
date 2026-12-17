@@ -15,7 +15,7 @@ MAX_READ_BYTES = 512 * 1024
 def _resolve_project_dir(project_code: str) -> Path:
     root = get_settings().workspace_root.resolve()
     project_dir = (root / project_code).resolve()
-    if not str(project_dir).startswith(str(root)) or project_dir == root:
+    if project_dir == root or not project_dir.is_relative_to(root):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid project code")
     if not project_dir.exists():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found")

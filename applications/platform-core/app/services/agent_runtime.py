@@ -37,6 +37,24 @@ class AgentRuntime:
     def __init__(self, gateway: LLMGatewayClient | None = None) -> None:
         self.gateway = gateway or LLMGatewayClient()
 
+    async def require_permission(
+        self,
+        db: AsyncSession,
+        *,
+        agent_code: str,
+        required_tier: PermissionTier,
+    ) -> AgentDefinition:
+        agent_def = await db.scalar(
+            select(AgentDefinition).where(
+                AgentDefinition.code == agent_code,
+                AgentDefinition.is_active.is_(True),
+            )
+        )
+        if not agent_def:
+            raise ValueError(f"Active agent definition not found: {agent_code}")
+        check_permission(agent_def, required_tier)
+        return agent_def
+
     async def run_agent(
         self,
         db: AsyncSession,
@@ -49,14 +67,11 @@ class AgentRuntime:
         instance_label: str | None = None,
         model_override: str | None = None,
     ) -> dict:
-        agent_def = await db.scalar(
-            select(AgentDefinition).where(
-                AgentDefinition.code == agent_code,
-                AgentDefinition.is_active.is_(True),
-            )
+        agent_def = await self.require_permission(
+            db,
+            agent_code=agent_code,
+            required_tier=PermissionTier.READ_WORKSPACE,
         )
-        if not agent_def:
-            raise ValueError(f"Active agent definition not found: {agent_code}")
 
         chosen_model = model_override or agent_def.default_model_alias
         execution = AgentExecution(

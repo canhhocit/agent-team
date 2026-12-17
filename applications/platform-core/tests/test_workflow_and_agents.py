@@ -21,6 +21,7 @@ from app.services.agent_runtime import AgentRuntime, PermissionDeniedError, chec
 from app.services.git_manager import GitPolicyError, GitWorkspaceManager  # noqa: E402
 from app.services.llm_gateway import BudgetExceededError, LLMGatewayClient  # noqa: E402
 from app.workflow.graph import build_sdlc_graph  # noqa: E402
+from app.workflow.teams import _extract_file_blocks, run_dev_team  # noqa: E402
 
 
 @pytest.fixture
@@ -48,6 +49,44 @@ async def test_agent_registry_and_permissions(db_env):
         check_permission(ba_req, PermissionTier.READ_WORKSPACE)
         with pytest.raises(PermissionDeniedError):
             check_permission(ba_req, PermissionTier.GIT_PUSH)
+
+        runtime = AgentRuntime()
+        await runtime.require_permission(
+            db,
+            agent_code="ba_requirement",
+            required_tier=PermissionTier.READ_WORKSPACE,
+        )
+        with pytest.raises(PermissionDeniedError):
+            await runtime.require_permission(
+                db,
+                agent_code="ba_requirement",
+                required_tier=PermissionTier.GIT_PUSH,
+            )
+
+
+async def test_dev_team_checks_git_permission_before_creating_workspace(db_env):
+    factory, tmp_path = db_env
+    async with factory() as db:
+        agents = await ensure_default_agents(db)
+        dev_lead = next(agent for agent in agents if agent.code == "dev_lead")
+        dev_lead.permission_tier = PermissionTier.READ_WORKSPACE.value
+        await db.commit()
+
+        with pytest.raises(PermissionDeniedError):
+            await run_dev_team(
+                {
+                    "project_id": str(uuid.uuid4()),
+                    "project_code": "denied-project",
+                    "task_id": str(uuid.uuid4()),
+                    "workflow_run_id": str(uuid.uuid4()),
+                    "goal": "Create a page",
+                    "complexity": "SMALL",
+                },
+                AgentRuntime(),
+                db,
+            )
+
+    assert not (tmp_path / "workspace" / "denied-project").exists()
 
 
 async def test_llm_gateway_fallback_and_optional_budget(db_env):
@@ -117,6 +156,18 @@ def test_git_policy_guards(tmp_path: Path):
         mgr.validate_push("main", autonomy_mode="C", force=True)
 
 
+def test_extract_file_blocks_parses_project_paths():
+    files = _extract_file_blocks(
+        "```file path=app/main.py\napp = True\n```\n"
+        "```file path='tests/test_app.py'\ndef test_app(): pass\n```"
+    )
+
+    assert files == {
+        "app/main.py": "app = True\n",
+        "tests/test_app.py": "def test_app(): pass\n",
+    }
+
+
 async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
     factory, tmp_path = db_env
     qa_attempts = 0
@@ -129,6 +180,10 @@ async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
         if "QA Lead" in sys_prompt:
             qa_attempts += 1
             content = "FAIL: missing null check" if qa_attempts == 1 else "PASS: all tests green"
+        elif "backend" in sys_prompt.lower():
+            content = "```file path=app/main.py\nfrom fastapi import FastAPI\napp = FastAPI()\n```"
+        elif "frontend" in sys_prompt.lower():
+            content = "```file path=index.html\n<!doctype html><html><body>Demo</body></html>\n```"
         else:
             content = "Generated structured output"
         return httpx.Response(
@@ -179,6 +234,8 @@ async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
     assert final_state["escalated"] is False
     assert "COMPLETED" in final_state["final_report"]
     assert final_state["git_branch"].startswith("feat/task-")
+    assert (tmp_path / "workspace" / "lib" / "source" / "app" / "main.py").exists()
+    assert (tmp_path / "workspace" / "lib" / "source" / "index.html").exists()
 
 
 async def test_small_task_runs_only_3_agents(db_env):
