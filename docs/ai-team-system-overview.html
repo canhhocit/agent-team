@@ -1,0 +1,1140 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI-Team Platform — Kiến Trúc Tổng Thể Hệ Thống</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10.7.0/dist/mermaid.min.js"></script>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --border: #cbd5e1;
+      --border-soft: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --navy: #1e3a5f;
+      --blue: #1d4ed8;
+      --teal: #0f766e;
+      --amber: #b45309;
+      --indigo: #4338ca;
+      --emerald: #15803d;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: 'Be Vietnam Pro', system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      font-size: 14px;
+      padding: 24px;
+    }
+
+    code, .mono {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 12.5px;
+      background: #f1f5f9;
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: #0f172a;
+    }
+
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+    }
+
+    /* Minimalist Flat Header */
+    .doc-header {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 20px 24px;
+      margin-bottom: 20px;
+    }
+
+    .doc-header h1 {
+      font-size: 22px;
+      font-weight: 700;
+      color: var(--navy);
+      margin-bottom: 4px;
+    }
+
+    .doc-header .subtitle {
+      color: var(--text-muted);
+      font-size: 13.5px;
+      margin-bottom: 12px;
+    }
+
+    .meta-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .meta-tag {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11.5px;
+      background: #f1f5f9;
+      border: 1px solid var(--border-soft);
+      color: var(--navy);
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-weight: 500;
+    }
+
+    /* Section */
+    .section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 22px 24px;
+      margin-bottom: 20px;
+    }
+
+    .section-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 17px;
+      font-weight: 700;
+      color: var(--navy);
+      padding-bottom: 10px;
+      margin-bottom: 16px;
+      border-bottom: 1px solid var(--border-soft);
+    }
+
+    .section-num {
+      font-family: 'JetBrains Mono', monospace;
+      background: var(--navy);
+      color: #ffffff;
+      font-size: 11.5px;
+      padding: 2px 8px;
+      border-radius: 4px;
+    }
+
+    /* Grids */
+    .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+
+    .card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }
+
+    .card h3 {
+      font-size: 14px;
+      font-weight: 700;
+      margin-bottom: 6px;
+      color: var(--navy);
+    }
+
+    .card p, .card li {
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    .card ul {
+      padding-left: 16px;
+      margin-top: 4px;
+    }
+
+    .card li { margin-bottom: 3px; }
+
+    /* Layer Box */
+    .arch-layer {
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      padding: 14px 16px;
+      margin-bottom: 12px;
+      background: #ffffff;
+    }
+
+    .arch-layer-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .arch-layer-title {
+      font-weight: 700;
+      font-size: 13.5px;
+      color: var(--navy);
+    }
+
+    .badge {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-weight: 600;
+    }
+
+    .badge-blue { background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; }
+    .badge-teal { background: #f0fdfa; color: #115e59; border: 1px solid #99f6e4; }
+    .badge-amber { background: #fffbeb; color: #92400e; border: 1px solid #fde68a; }
+    .badge-indigo { background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; }
+    .badge-emerald { background: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; }
+
+    .step-badge {
+      display: inline-block;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      font-weight: 700;
+      background: #e2e8f0;
+      color: var(--navy);
+      padding: 2px 7px;
+      border-radius: 4px;
+      margin-bottom: 6px;
+    }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      margin-top: 6px;
+    }
+
+    th, td {
+      border: 1px solid var(--border-soft);
+      padding: 8px 11px;
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      background: #f1f5f9;
+      color: var(--navy);
+      font-weight: 700;
+      font-size: 12.5px;
+    }
+
+    /* Diagrams: Full-width by default for clarity */
+    .diagram-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .diagram-pair {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 16px;
+    }
+
+    .diagram-card {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px 18px;
+      overflow-x: auto;
+    }
+
+    .diagram-title {
+      font-weight: 700;
+      font-size: 14px;
+      color: var(--navy);
+      margin-bottom: 3px;
+    }
+
+    .diagram-desc {
+      font-size: 12.5px;
+      color: var(--text-muted);
+      margin-bottom: 12px;
+    }
+
+    .mermaid {
+      display: flex;
+      justify-content: center;
+      min-height: 120px;
+    }
+
+    .svg-wrap {
+      width: 100%;
+      overflow-x: auto;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    @media (max-width: 1200px) {
+      .grid-4, .grid-3, .grid-2, .diagram-pair {
+        grid-template-columns: 1fr;
+      }
+      body { padding: 12px; }
+    }
+
+    @media print {
+      body { background: #ffffff; padding: 0; font-size: 12px; }
+      .section, .diagram-card { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+
+    <!-- HEADER TỐI GIẢN -->
+    <header class="doc-header">
+      <h1>AI-TEAM PLATFORM — KIẾN TRÚC TỔNG THỂ HỆ THỐNG</h1>
+      <p class="subtitle">Nền tảng điều phối đa tác nhân AI (BA · DEV · TEST) vận hành qua Telegram trên hạ tầng Docker 16GB RAM (Phase 0 · Architecture Discovery).</p>
+      <div class="meta-tags">
+        <span class="meta-tag">Hạ tầng: Windows/WSL2 · 16GB RAM · 6 Cores</span>
+        <span class="meta-tag">Stack: FastAPI · LangGraph · LiteLLM · PostgreSQL · Redis · MinIO</span>
+        <span class="meta-tag">Đỉnh RAM: ~7.49 / 9.5 GB</span>
+        <span class="meta-tag">Chế độ tự chủ: Mode A · B · C</span>
+      </div>
+    </header>
+
+    <!-- 01. TỔNG QUAN HỆ THỐNG -->
+    <section class="section">
+      <h2 class="section-title"><span class="section-num">01</span> Tổng Quan Hệ Thống &amp; Nguyên Tắc Thiết Kế Cốt Lõi</h2>
+      <div class="grid-4">
+        <div class="card">
+          <h3>Nhóm BA (Phân tích)</h3>
+          <ul>
+            <li>Nhận prompt &amp; file (PDF/DOCX/XLSX).</li>
+            <li>Phân tích song song: Requirement, System, Security.</li>
+            <li>BA Lead tổng hợp thành đặc tả SRS.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Nhóm DEV (Phát triển)</h3>
+          <ul>
+            <li>Architect thiết kế &amp; chia task độc lập.</li>
+            <li>Backend/Frontend/DB code trên Git branch riêng.</li>
+            <li>Code Reviewer &amp; Security Reviewer kiểm tra chéo.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Nhóm TEST (Kiểm thử)</h3>
+          <ul>
+            <li>Thiết kế test case từ đặc tả BA.</li>
+            <li>Chạy Unit/API/Security test trong Sandbox.</li>
+            <li>Tạo Bug Report quay vòng DEV sửa nếu Fail.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Cơ chế Runtime Nhẹ</h3>
+          <ul>
+            <li><strong>Không tạo 1 container cho 1 Agent.</strong></li>
+            <li>Agent là AsyncIO task gọi API qua LiteLLM.</li>
+            <li>Chỉ tạo Docker Sandbox khi build/test code.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="grid-3" style="margin-top: 14px;">
+        <div class="card">
+          <h3>1. Agent Definition</h3>
+          <p>Cấu hình tĩnh (YAML/DB): vai trò, prompt, danh sách tool, bậc quyền, model mặc định &amp; fallback.</p>
+        </div>
+        <div class="card">
+          <h3>2. Agent Instance</h3>
+          <p>Thực thể logic được tạo theo task (VD: <code>backend-dev#1</code> làm Auth, <code>backend-dev#2</code> làm Book trên 2 branch khác nhau).</p>
+        </div>
+        <div class="card">
+          <h3>3. Agent Execution</h3>
+          <p>Một lượt chạy cụ thể gắn với <code>workflow_run_id</code>, lưu vết model đã gọi, token, chi phí USD và kết quả.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 02. KIẾN TRÚC 4 TẦNG -->
+    <section class="section">
+      <h2 class="section-title"><span class="section-num">02</span> Kiến Trúc Hệ Thống &amp; Thành Phần Kỹ Thuật (4 Tầng)</h2>
+
+      <div class="arch-layer">
+        <div class="arch-layer-header">
+          <span class="arch-layer-title">Tầng 1 · Giao Tiếp Người Dùng (Telegram Bot Service)</span>
+          <span class="badge badge-blue">aiogram 3.x · Long Polling · Không Web UI</span>
+        </div>
+        <div class="grid-3">
+          <div class="card">
+            <h3>Xác thực &amp; Lệnh</h3>
+            <p>Whitelist <code>telegram_id</code>; hỗ trợ <code>/project</code>, <code>/task</code>, <code>/mode</code>, <code>/model</code>, <code>/approve</code>, <code>/cost</code>.</p>
+          </div>
+          <div class="card">
+            <h3>NLP Intent Router</h3>
+            <p>Phân giải yêu cầu tiếng Việt/Anh tự nhiên thành hành động có cấu trúc bằng Fast Model.</p>
+          </div>
+          <div class="card">
+            <h3>Xử lý File An Toàn</h3>
+            <p>Giới hạn 20MB, chống Zip Slip/Zip Bomb, bọc nội dung trích xuất trong thẻ dữ liệu không tin cậy.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="arch-layer">
+        <div class="arch-layer-header">
+          <span class="arch-layer-title">Tầng 2 · Lõi Điều Phối &amp; An Ninh (Platform Core <code>:8000</code>)</span>
+          <span class="badge badge-indigo">Modular Monolith · FastAPI + LangGraph</span>
+        </div>
+        <div class="grid-3">
+          <div class="card">
+            <h3>Central Orchestrator</h3>
+            <p>Điều phối đồ thị tuần tự, song song, vòng lặp sửa lỗi (tối đa 3 vòng) và cổng duyệt <code>interrupt()</code>.</p>
+          </div>
+          <div class="card">
+            <h3>Policy &amp; Permission Engine</h3>
+            <p>Kiểm soát Mode A/B/C (Global → Project → Task) và 7 cấp quyền Agent; ghi Audit Log.</p>
+          </div>
+          <div class="card">
+            <h3>Execution Broker &amp; Workspace</h3>
+            <p>Quản lý Git worktree theo task; gọi <code>docker-socket-proxy</code> mở Sandbox Worker (tối đa 2).</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="arch-layer">
+        <div class="arch-layer-header">
+          <span class="arch-layer-title">Tầng 3 · Các Nhóm Agent &amp; Cổng Đa Model (Model Gateway)</span>
+          <span class="badge badge-teal">LiteLLM Proxy :4000 · Multi-Provider</span>
+        </div>
+        <div class="grid-4">
+          <div class="card"><h3>Nhóm BA</h3><p>BA Lead, Requirement, Business, System, Security, Docs.</p></div>
+          <div class="card"><h3>Nhóm DEV</h3><p>DEV Lead, Architect, BE, FE, DB, Code &amp; Sec Reviewer.</p></div>
+          <div class="card"><h3>Nhóm TEST</h3><p>QA Lead, Test Analyst, Designer, Auto/API/Sec Tester, Bug Analyst.</p></div>
+          <div class="card"><h3>LiteLLM Gateway</h3><p>Định tuyến OpenAI, Anthropic, Gemini; Fallback chain &amp; Budget cap.</p></div>
+        </div>
+      </div>
+
+      <div class="arch-layer">
+        <div class="arch-layer-header">
+          <span class="arch-layer-title">Tầng 4 · Dữ Liệu Bền Vững &amp; Object Storage</span>
+          <span class="badge badge-emerald">PostgreSQL 16 · Redis 7 · MinIO S3 · Git Workspace</span>
+        </div>
+        <div class="grid-4">
+          <div class="card"><h3>PostgreSQL 16 (<code>:5432</code>)</h3><p>Lưu Project, Task, Agent, Hot Checkpoint, Cost Ledger, Audit Log.</p></div>
+          <div class="card"><h3>Redis 7 (<code>:6379</code>)</h3><p>Lock Git branch, Semaphore giới hạn 2 Sandbox Worker, Pub/Sub tiến độ.</p></div>
+          <div class="card"><h3>MinIO S3 (<code>:9000</code>)</h3><p>Lưu file upload, SRS, build artifacts, test reports, logs dài &amp; cold checkpoints.</p></div>
+          <div class="card"><h3>Git Workspace</h3><p>Chỉ giữ thư mục <code>source/</code> (Git worktree) để Sandbox compile nhanh.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03. LUỒNG NGHIỆP VỤ TRỌNG TÂM -->
+    <section class="section">
+      <h2 class="section-title"><span class="section-num">03</span> Luồng Vận Hành Thực Tế (Ví dụ: Hệ Thống Quản Lý Thư Viện)</h2>
+      <div class="grid-4">
+        <div class="card">
+          <span class="step-badge">BƯỚC 1 · BA PHÂN TÍCH</span>
+          <h3>Tiếp nhận &amp; Đặc tả</h3>
+          <p>User gửi prompt qua Telegram → Requirement, System, Security Analyst chạy song song → BA Lead tổng hợp SRS → Tạm dừng chờ User duyệt.</p>
+        </div>
+        <div class="card">
+          <span class="step-badge">BƯỚC 2 · DEV TRIỂN KHAI</span>
+          <h3>Thiết kế &amp; Viết code</h3>
+          <p>User bấm <strong>Approve</strong> → Architect chia task → BE (Spring Boot) &amp; FE (React) code trên 2 Git branch riêng → Reviewer kiểm tra chéo.</p>
+        </div>
+        <div class="card">
+          <span class="step-badge">BƯỚC 3 · TEST &amp; SỬA LỖI</span>
+          <h3>Sandbox Test &amp; Loop</h3>
+          <p>Execution Broker mở Sandbox chạy <code>mvn test</code> &amp; API test → Nếu Fail, Bug Analyst giao lại DEV sửa và test lại (tối đa 3 vòng).</p>
+        </div>
+        <div class="card">
+          <span class="step-badge">BƯỚC 4 · BÀN GIAO</span>
+          <h3>Cổng Git &amp; Báo cáo</h3>
+          <p>Kiểm tra Mode A/B/C → Xin duyệt Push (Mode A) hoặc tự tạo PR (Mode B/C) → Gửi source zip, test report và tổng chi phí USD về Telegram.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 04. PHÂN QUYỀN & CHẾ ĐỘ TỰ CHỦ -->
+    <section class="section">
+      <h2 class="section-title"><span class="section-num">04</span> Chế Độ Tự Chủ (Mode A/B/C) &amp; Phân Quyền Agent</h2>
+      <div class="grid-2">
+        <div class="card">
+          <h3>3 Chế Độ Tự Chủ (Override: Global → Project → Task)</h3>
+          <table>
+            <thead>
+              <tr><th>Mode</th><th>Phân tích / Code / Test</th><th>Git Commit &amp; Push</th><th>Deploy</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Mode A</strong> (Approval)</td><td>Tự động</td><td>Cần Inline Approval</td><td>Cần Inline Approval</td></tr>
+              <tr><td><strong>Mode B</strong> (Auto Dev)</td><td>Tự động</td><td>Tự Commit/Push/PR theo policy</td><td>Chặn hoặc cần Approval</td></tr>
+              <tr><td><strong>Mode C</strong> (Full Auto)</td><td>Tự động</td><td>Tự động (cấm force-push <code>main</code>)</td><td>Tự Deploy nếu trong Budget</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="card">
+          <h3>7 Cấp Quyền Tác Nhân (Agent Permission Tiers)</h3>
+          <table>
+            <thead>
+              <tr><th>Cấp</th><th>Quyền hạn</th><th>Phạm vi áp dụng</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>1–2</td><td><code>READ / WRITE_WORKSPACE</code></td><td>Đọc/ghi đúng thư mục project được giao</td></tr>
+              <tr><td>3</td><td><code>RUN_SANDBOX_CMD</code></td><td>Chạy build/test qua Execution Broker</td></tr>
+              <tr><td>4–5</td><td><code>GIT_LOCAL / GIT_COMMIT</code></td><td>DEV Agents, DEV Lead (tuân thủ Mode A/B/C)</td></tr>
+              <tr><td>6–7</td><td><code>GIT_PUSH / DEPLOY_OP</code></td><td>Chỉ Lead/Release Role + Policy Gate</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 05. HỆ THỐNG BIỂU ĐỒ KIẾN TRÚC & NGHIỆP VỤ -->
+    <section class="section">
+      <h2 class="section-title"><span class="section-num">05</span> Hệ Thống Biểu Đồ Kiến Trúc &amp; Nghiệp Vụ</h2>
+      <div class="diagram-stack">
+
+        <!-- Hình 5.1: Use Case SVG -->
+        <div class="diagram-card">
+          <div class="diagram-title">Hình 5.1 · Biểu đồ Use Case Tổng Thể Hệ Thống (SVG)</div>
+          <div class="diagram-desc">Ranh giới giữa người dùng (Thành viên, Project Owner), các ca sử dụng cốt lõi và hệ thống ngoài (AI Providers, Docker Sandbox).</div>
+          <div class="svg-wrap">
+            <svg width="920" height="52" viewBox="0 0 920 52" xmlns="http://www.w3.org/2000/svg" style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:6px;margin-bottom:10px;">
+              <circle cx="28" cy="17" r="6" fill="none" stroke="#1e3a5f" stroke-width="1.8"/>
+              <line x1="28" y1="23" x2="28" y2="37" stroke="#1e3a5f" stroke-width="1.8"/>
+              <line x1="18" y1="28" x2="38" y2="28" stroke="#1e3a5f" stroke-width="1.8"/>
+              <line x1="28" y1="37" x2="20" y2="46" stroke="#1e3a5f" stroke-width="1.8"/>
+              <line x1="28" y1="37" x2="36" y2="46" stroke="#1e3a5f" stroke-width="1.8"/>
+              <text x="46" y="31" font-size="11.5" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">Tác nhân</text>
+              <ellipse cx="155" cy="27" rx="28" ry="12" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.6"/>
+              <text x="192" y="31" font-size="11.5" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">Ca sử dụng</text>
+              <rect x="285" y="13" width="32" height="26" rx="4" fill="none" stroke="#475569" stroke-width="1.6" stroke-dasharray="4 2"/>
+              <text x="325" y="31" font-size="11.5" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">Ranh giới hệ thống</text>
+              <line x1="460" y1="27" x2="495" y2="27" stroke="#334155" stroke-width="1.6"/>
+              <text x="503" y="31" font-size="11.5" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">Tương tác</text>
+              <line x1="585" y1="27" x2="615" y2="27" stroke="#1e3a5f" stroke-width="1.6"/>
+              <polygon points="615,21 627,27 615,33" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.6"/>
+              <text x="634" y="31" font-size="11.5" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">Kế thừa</text>
+              <line x1="705" y1="27" x2="748" y2="27" stroke="#0f766e" stroke-width="1.6" stroke-dasharray="4 3"/>
+              <polyline points="742,22 749,27 742,32" fill="none" stroke="#0f766e" stroke-width="1.6"/>
+              <text x="758" y="31" font-size="11.5" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">«include» / «extend»</text>
+            </svg>
+
+            <svg width="920" height="410" viewBox="0 0 920 410" xmlns="http://www.w3.org/2000/svg">
+              <rect x="175" y="12" width="560" height="386" rx="10" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.8" stroke-dasharray="6 3"/>
+              <text x="455" y="35" text-anchor="middle" font-size="13" font-weight="700" font-family="Be Vietnam Pro, sans-serif" fill="#1e3a5f">AI-TEAM PLATFORM</text>
+
+              <g>
+                <circle cx="65" cy="90" r="11" fill="#eff6ff" stroke="#1e3a5f" stroke-width="1.8"/>
+                <line x1="65" y1="101" x2="65" y2="135" stroke="#1e3a5f" stroke-width="1.8"/>
+                <line x1="46" y1="114" x2="84" y2="114" stroke="#1e3a5f" stroke-width="1.8"/>
+                <line x1="65" y1="135" x2="49" y2="160" stroke="#1e3a5f" stroke-width="1.8"/>
+                <line x1="65" y1="135" x2="81" y2="160" stroke="#1e3a5f" stroke-width="1.8"/>
+                <text x="65" y="177" text-anchor="middle" font-size="12" font-weight="600" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">Thành viên</text>
+              </g>
+
+              <g>
+                <circle cx="65" cy="265" r="11" fill="#fffbeb" stroke="#b45309" stroke-width="1.8"/>
+                <line x1="65" y1="276" x2="65" y2="310" stroke="#b45309" stroke-width="1.8"/>
+                <line x1="46" y1="289" x2="84" y2="289" stroke="#b45309" stroke-width="1.8"/>
+                <line x1="65" y1="310" x2="49" y2="335" stroke="#b45309" stroke-width="1.8"/>
+                <line x1="65" y1="310" x2="81" y2="335" stroke="#b45309" stroke-width="1.8"/>
+                <text x="65" y="352" text-anchor="middle" font-size="12" font-weight="700" font-family="Be Vietnam Pro, sans-serif" fill="#92400e">Project Owner</text>
+              </g>
+              <line x1="65" y1="248" x2="65" y2="196" stroke="#1e3a5f" stroke-width="1.6"/>
+              <polygon points="59,196 65,184 71,196" fill="#ffffff" stroke="#1e3a5f" stroke-width="1.6"/>
+
+              <g>
+                <circle cx="845" cy="105" r="11" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.8"/>
+                <line x1="845" y1="116" x2="845" y2="146" stroke="#0f766e" stroke-width="1.8"/>
+                <line x1="828" y1="127" x2="862" y2="127" stroke="#0f766e" stroke-width="1.8"/>
+                <line x1="845" y1="146" x2="831" y2="167" stroke="#0f766e" stroke-width="1.8"/>
+                <line x1="845" y1="146" x2="859" y2="167" stroke="#0f766e" stroke-width="1.8"/>
+                <text x="845" y="184" text-anchor="middle" font-size="11.5" font-weight="600" font-family="Be Vietnam Pro, sans-serif" fill="#0f766e">«system» AI Providers</text>
+              </g>
+
+              <g>
+                <circle cx="845" cy="270" r="11" fill="#eef2ff" stroke="#4338ca" stroke-width="1.8"/>
+                <line x1="845" y1="281" x2="845" y2="311" stroke="#4338ca" stroke-width="1.8"/>
+                <line x1="828" y1="292" x2="862" y2="292" stroke="#4338ca" stroke-width="1.8"/>
+                <line x1="845" y1="311" x2="831" y2="332" stroke="#4338ca" stroke-width="1.8"/>
+                <line x1="845" y1="311" x2="859" y2="332" stroke="#4338ca" stroke-width="1.8"/>
+                <text x="845" y="349" text-anchor="middle" font-size="11.5" font-weight="600" font-family="Be Vietnam Pro, sans-serif" fill="#4338ca">«system» Docker Sandbox</text>
+              </g>
+
+              <ellipse cx="305" cy="90" rx="98" ry="23" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.6"/>
+              <text x="305" y="94" text-anchor="middle" font-size="12" font-weight="600" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">Khởi tạo Project &amp; Gửi Yêu Cầu</text>
+
+              <ellipse cx="305" cy="165" rx="98" ry="23" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.6"/>
+              <text x="305" y="169" text-anchor="middle" font-size="12" font-weight="600" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">Theo dõi Trạng Thái &amp; Chi Phí</text>
+
+              <ellipse cx="585" cy="115" rx="105" ry="23" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.6"/>
+              <text x="585" y="119" text-anchor="middle" font-size="12" font-weight="600" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">Điều phối Đa Agent &amp; Model</text>
+
+              <ellipse cx="305" cy="252" rx="98" ry="23" fill="#fffbeb" stroke="#b45309" stroke-width="1.6"/>
+              <text x="305" y="256" text-anchor="middle" font-size="12" font-weight="600" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">Phê duyệt Gate (Approve/Reject)</text>
+
+              <ellipse cx="305" cy="335" rx="98" ry="23" fill="#fffbeb" stroke="#b45309" stroke-width="1.6"/>
+              <text x="305" y="339" text-anchor="middle" font-size="12" font-weight="600" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">Cấu hình Mode A/B/C &amp; Model</text>
+
+              <ellipse cx="585" cy="228" rx="105" ry="23" fill="#eef2ff" stroke="#4338ca" stroke-width="1.6"/>
+              <text x="585" y="232" text-anchor="middle" font-size="12" font-weight="600" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">Build &amp; Test trong Sandbox</text>
+
+              <ellipse cx="585" cy="325" rx="105" ry="23" fill="#f0fdf4" stroke="#15803d" stroke-width="1.6"/>
+              <text x="585" y="329" text-anchor="middle" font-size="12" font-weight="600" font-family="Be Vietnam Pro, sans-serif" fill="#0f172a">Quản lý Git Branch &amp; Artifact</text>
+
+              <line x1="88" y1="110" x2="207" y2="90" stroke="#334155" stroke-width="1.4"/>
+              <line x1="88" y1="125" x2="207" y2="165" stroke="#334155" stroke-width="1.4"/>
+              <line x1="88" y1="285" x2="207" y2="252" stroke="#92400e" stroke-width="1.4"/>
+              <line x1="88" y1="305" x2="207" y2="335" stroke="#92400e" stroke-width="1.4"/>
+              <line x1="690" y1="115" x2="825" y2="125" stroke="#0f766e" stroke-width="1.4"/>
+              <line x1="690" y1="228" x2="825" y2="288" stroke="#4338ca" stroke-width="1.4"/>
+
+              <line x1="403" y1="93" x2="478" y2="110" stroke="#0f766e" stroke-width="1.4" stroke-dasharray="4 3"/>
+              <polyline points="471,104 479,110 470,114" fill="none" stroke="#0f766e" stroke-width="1.4"/>
+              <text x="440" y="91" text-anchor="middle" font-size="10.5" font-family="JetBrains Mono, monospace" fill="#0f766e">«include»</text>
+
+              <line x1="585" y1="205" x2="585" y2="140" stroke="#4338ca" stroke-width="1.4" stroke-dasharray="4 3"/>
+              <polyline points="580,147 585,139 590,147" fill="none" stroke="#4338ca" stroke-width="1.4"/>
+              <text x="622" y="176" text-anchor="middle" font-size="10.5" font-family="JetBrains Mono, monospace" fill="#4338ca">«extend»</text>
+
+              <line x1="403" y1="257" x2="480" y2="315" stroke="#15803d" stroke-width="1.4" stroke-dasharray="4 3"/>
+              <polyline points="471,314 481,316 476,307" fill="none" stroke="#15803d" stroke-width="1.4"/>
+              <text x="458" y="277" text-anchor="middle" font-size="10.5" font-family="JetBrains Mono, monospace" fill="#15803d">«include»</text>
+            </svg>
+          </div>
+        </div>
+
+        <!-- Hình 5.2: Diagram 1 - System Overview -->
+        <div class="diagram-card">
+          <div class="diagram-title">Hình 5.2 · Diagram 1 — System Overview (Tổng Quan Nền Tảng)</div>
+          <div class="diagram-desc">Quan hệ giữa 4 tầng: Giao tiếp Telegram, Platform Core, AI Gateway / Sandbox và Dữ liệu bền vững.</div>
+          <div class="mermaid">
+flowchart LR
+  User[Project Owner] --> Bot[Telegram Bot<br/>aiogram 3.x]
+  Bot -->|REST / SSE| Core[Platform Core<br/>FastAPI + LangGraph]
+  Core -->|OpenAI SDK| LiteLLM[LiteLLM Gateway :4000]
+  LiteLLM --> Providers[OpenAI / Anthropic / Gemini]
+  Core -->|Execution Broker| Proxy[Docker Socket Proxy]
+  Proxy --> Sandbox[Ephemeral Sandbox Workers]
+  Core --> PG[(PostgreSQL 16<br/>State &amp; Hot Checkpoints)]
+  Core --> Redis[(Redis 7<br/>Locks &amp; Semaphore)]
+  Core --> MinIO[(MinIO S3 :9000<br/>Artifacts &amp; Cold Archive)]
+  Sandbox <-->|Mount source only| WS[(Git Workspace)]
+          </div>
+        </div>
+
+        <!-- Hình 5.3: Diagram 2 - Agent Organization -->
+        <div class="diagram-card">
+          <div class="diagram-title">Hình 5.3 · Diagram 2 — Agent Organization (Tổ Chức Đội Ngũ)</div>
+          <div class="diagram-desc">Mọi phối hợp giữa các Agent đều đi qua Central Orchestrator, không cho phép tự ý gọi chéo.</div>
+          <div class="mermaid">
+flowchart TB
+  Orch[Central Orchestrator<br/>LangGraph State Machine]
+  Orch --> BAL[BA Lead Agent]
+  Orch --> DEVL[DEV Lead Agent]
+  Orch --> QAL[QA Lead Agent]
+
+  subgraph BA[BA Team]
+    BAL --> BA1[Requirement &amp; Business]
+    BAL --> BA2[System &amp; Security Analyst]
+    BAL --> BA3[Documentation Agent]
+  end
+
+  subgraph DEV[DEV Team]
+    DEVL --> D1[Software Architect]
+    DEVL --> D2[Backend / Frontend / DB]
+    DEVL --> D3[Code &amp; Security Reviewer]
+  end
+
+  subgraph TEST[TEST Team]
+    QAL --> T1[Test Analyst &amp; Designer]
+    QAL --> T2[API / Automation / Sec Tester]
+    QAL --> T3[Bug Analyst]
+  end
+          </div>
+        </div>
+
+        <!-- Hình 5.4 & 5.5 -->
+        <div class="diagram-pair">
+          <div class="diagram-card">
+            <div class="diagram-title">Hình 5.4 · Diagram 3 — Multi-Agent &amp; Multi-Model</div>
+            <div class="diagram-desc">1 chức năng gọi song song nhiều Agent; mỗi Agent định tuyến nhiều Model qua LiteLLM.</div>
+            <div class="mermaid">
+flowchart LR
+  Task[Tính năng: JWT Auth] --> A1[Backend Agent]
+  Task --> A2[Security Reviewer]
+  Task --> A3[API Tester]
+
+  A1 -->|Coding Primary| GW[LiteLLM :4000]
+  A1 -.->|Fallback| GW
+  A2 -->|Reasoning| GW
+  A3 -->|Fast Model| GW
+
+  GW --> P1[Anthropic Claude]
+  GW --> P2[OpenAI GPT]
+  GW --> P3[Google Gemini]
+            </div>
+          </div>
+
+          <div class="diagram-card">
+            <div class="diagram-title">Hình 5.5 · Diagram 4 — Workflow Execution</div>
+            <div class="diagram-desc">Luồng BA → Approval → DEV → Review → TEST → Loop sửa lỗi (tối đa 3 vòng).</div>
+            <div class="mermaid">
+flowchart TD
+  Start([User Request]) --> BA[BA Parallel Analysis]
+  BA --> BALead[BA Lead Aggregation]
+  BALead --> Gate1{User Approval}
+  Gate1 -->|Reject| BA
+  Gate1 -->|Approve| DEV[DEV Branch Isolated]
+  DEV --> Rev[Code &amp; Sec Review]
+  Rev --> Test[Sandbox Test Execution]
+  Test --> Eval{Quality Gate}
+  Eval -->|Fail &amp; loop lt 3| Fix[DEV Bug Fix]
+  Fix --> Test
+  Eval -->|Fail &amp; loop == 3| Esc[Escalate to Human]
+  Eval -->|Pass| Final([Final Report &amp; Git Gate])
+            </div>
+          </div>
+        </div>
+
+        <!-- Hình 5.6: Diagram 5 - Telegram Interaction Sequence -->
+        <div class="diagram-card">
+          <div class="diagram-title">Hình 5.6 · Diagram 5 — Telegram Interaction &amp; Inline Approval Sequence</div>
+          <div class="diagram-desc">Mọi yêu cầu từ User đi qua Bot → Platform API → Orchestrator → PostgreSQL; phản hồi tiến độ &amp; duyệt đi qua Redis Pub/Sub.</div>
+          <div class="mermaid">
+sequenceDiagram
+  actor User as Project Owner
+  participant Bot as Telegram Bot
+  participant API as Platform API
+  participant Orch as Orchestrator
+  participant DB as PostgreSQL
+
+  User->>Bot: Gui lenh /task create hoac prompt
+  activate Bot
+  Bot->>Bot: Kiem tra Allowlist telegram_id
+  Bot->>API: POST /api/v1/tasks
+  activate API
+  API->>DB: Luu Task &amp; khoi tao WorkflowRun
+  activate DB
+  DB-->>API: Task ID
+  deactivate DB
+  API-)Orch: Kich hoat LangGraph Workflow bat dong bo
+  API-->>Bot: 202 Accepted
+  deactivate API
+  Bot-->>User: Da tiep nhan task va bat dau BA
+  deactivate Bot
+
+  Note over Orch,DB: Workflow chay den cong phe duyet interrupt()
+  Orch->>DB: Luu Checkpoint &amp; ApprovalRequest
+  Orch-)Bot: Day su kien can phe duyet qua Redis PubSub
+  activate Bot
+  Bot-->>User: Hien thi Inline Keyboard Approve / Reject
+  deactivate Bot
+
+  User->>Bot: Nhan nut Approve
+  activate Bot
+  Bot->>API: POST /api/v1/approvals/id/decide
+  activate API
+  API->>DB: Cap nhat trang thai APPROVED &amp; AuditLog
+  API-)Orch: Command resume workflow
+  API-->>Bot: 200 OK
+  deactivate API
+  Bot-->>User: Da phe duyet, DEV dang trien khai
+  deactivate Bot
+          </div>
+        </div>
+
+        <!-- Hình 5.7 & 5.8 -->
+        <div class="diagram-pair">
+          <div class="diagram-card">
+            <div class="diagram-title">Hình 5.7 · Diagram 6 — Docker Deployment (16GB RAM)</div>
+            <div class="diagram-desc">7 container cố định + tối đa 2 Sandbox Workers, tách 3 mạng Docker.</div>
+            <div class="mermaid">
+flowchart TB
+  subgraph FrontNet[frontend-net]
+    TGBot[ai-team-telegram 256MB]
+  end
+
+  subgraph BackNet[backend-net internal]
+    Core[ai-team-core :8000 1536MB]
+    Lite[ai-team-litellm :4000 512MB]
+    PG[(ai-team-postgres :5432 512MB)]
+    RD[(ai-team-redis :6379 192MB)]
+    MinIO[(ai-team-minio :9000 384MB)]
+    DProxy[ai-team-docker-proxy 64MB]
+  end
+
+  subgraph SandNet[sandbox-net isolated]
+    W1[Sandbox Worker 1 - 2048MB]
+    W2[Sandbox Worker 2 - 2048MB]
+  end
+
+  TGBot --> Core
+  Core --> Lite
+  Core --> PG
+  Core --> RD
+  Core --> MinIO
+  Core --> DProxy
+  DProxy -.-> W1
+  DProxy -.-> W2
+            </div>
+          </div>
+
+          <div class="diagram-card">
+            <div class="diagram-title">Hình 5.8 · Diagram 7 — Workspace &amp; Execution Isolation</div>
+            <div class="diagram-desc">Sandbox chỉ mount <code>/source</code>; artifacts &amp; reports được đẩy lên MinIO S3.</div>
+            <div class="mermaid">
+flowchart LR
+  Agent[DEV / TEST Agent] -->|Typed Tool| Broker[Execution Broker]
+  Broker -->|Semaphore| Redis[(Redis Lock)]
+  Broker -->|Filtered API| Proxy[Docker Socket Proxy]
+  Proxy -->|--cap-drop=ALL| Worker[Sandbox Container]
+  Src[/workspace/source - Git Worktree/] <-->|Bind Mount RW| Worker
+  Broker -->|Upload S3| MinIO[(MinIO S3 Bucket)]
+            </div>
+          </div>
+        </div>
+
+        <!-- Hình 5.9: Diagram 8 - Future Scaling -->
+        <div class="diagram-card">
+          <div class="diagram-title">Hình 5.9 · Diagram 8 — Future Scaling Architecture (Multi-Server)</div>
+          <div class="diagram-desc">Tách Build/Test Sandbox và Stateless Agent Workers sang các server khác qua Redis/Message Bus mà không phải viết lại lõi.</div>
+          <div class="mermaid">
+flowchart LR
+  subgraph Node1[Control Plane Server]
+    API[Platform API &amp; Orchestrator]
+    TG[Telegram / Web UI]
+    PG[(Primary PostgreSQL)]
+    RD[(Redis / Message Bus)]
+    GW[LiteLLM Cluster]
+  end
+
+  subgraph Node2[Build &amp; Test Server 32GB+]
+    Runner1[Remote Sandbox Agent]
+    SB1[Docker Workers Pool]
+    Runner1 --> SB1
+  end
+
+  subgraph Node3[Agent Runtime Node]
+    WorkerRuntime[Stateless Agent Workers]
+  end
+
+  API <--> RD
+  RD <--> Runner1
+  RD <--> WorkerRuntime
+  WorkerRuntime --> GW
+  WorkerRuntime --> PG
+          </div>
+        </div>
+
+        <!-- Hình 5.10 & 5.11: State Machines -->
+        <div class="diagram-pair">
+          <div class="diagram-card">
+            <div class="diagram-title">Hình 5.10 · Vòng Đời Workflow (State Machine)</div>
+            <div class="diagram-desc">Lưu checkpoint mỗi bước tại PostgreSQL, hỗ trợ tạm dừng và leo thang.</div>
+            <div class="mermaid">
+stateDiagram-v2
+  [*] --> WF_QUEUED
+  WF_QUEUED --> WF_RUNNING : Bat dau phan tich
+  WF_RUNNING --> WF_WAITING_APPROVAL : Cham cong phe duyet
+  WF_WAITING_APPROVAL --> WF_RUNNING : User Approve
+  WF_WAITING_APPROVAL --> WF_PAUSED : User Reject hoac Tam dung
+  WF_RUNNING --> WF_PAUSED : Lenh pause hoac het ngan sach
+  WF_PAUSED --> WF_RUNNING : Lenh resume
+  WF_RUNNING --> WF_ESCALATED : Vuot gioi han 3 vong lap
+  WF_ESCALATED --> WF_RUNNING : User can thiep tiep tuc
+  WF_RUNNING --> WF_COMPLETED : Pass kiem thu
+  WF_RUNNING --> WF_FAILED : Loi he thong
+  WF_COMPLETED --> [*]
+            </div>
+          </div>
+
+          <div class="diagram-card">
+            <div class="diagram-title">Hình 5.11 · Vòng Đời Yêu Cầu Phê Duyệt</div>
+            <div class="diagram-desc">Quản lý trạng thái Inline Keyboard trên Telegram kèm thời hạn hết hạn.</div>
+            <div class="mermaid">
+stateDiagram-v2
+  [*] --> AP_PENDING
+  AP_PENDING --> AP_APPROVED : Owner bam Approve
+  AP_PENDING --> AP_REJECTED : Owner bam Reject
+  AP_PENDING --> AP_EXPIRED : Qua thoi han cho duyet
+  AP_APPROVED --> [*]
+  AP_REJECTED --> [*]
+  AP_EXPIRED --> [*]
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- 06. BẢNG QUY HOẠCH THÀNH PHẦN & TÀI NGUYÊN -->
+    <section class="section">
+      <h2 class="section-title"><span class="section-num">06</span> Bảng Quy Hoạch Thành Phần Kỹ Thuật &amp; Tài Nguyên (16GB RAM)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Container / Service</th>
+            <th>Cổng &amp; Mạng</th>
+            <th>RAM Limit</th>
+            <th>CPU</th>
+            <th>Vai trò &amp; Cơ chế nổi bật</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>ai-team-telegram</code></td>
+            <td>Outbound HTTPS · <code>frontend-net</code></td>
+            <td><strong>256 MB</strong></td>
+            <td>0.5</td>
+            <td>aiogram 3.x Long Polling, Allowlist Middleware, File Sanitizer</td>
+          </tr>
+          <tr>
+            <td><code>ai-team-core</code></td>
+            <td><code>:8000</code> · <code>frontend/backend-net</code></td>
+            <td><strong>1536 MB</strong></td>
+            <td>1.5</td>
+            <td>FastAPI + LangGraph Checkpointer + Agent Runtime (max 5 LLM req đồng thời)</td>
+          </tr>
+          <tr>
+            <td><code>ai-team-litellm</code></td>
+            <td><code>:4000</code> · <code>backend-net</code></td>
+            <td><strong>512 MB</strong></td>
+            <td>1.0</td>
+            <td>Multi-provider Proxy, Fallback Chain, Cost &amp; Token Tracking</td>
+          </tr>
+          <tr>
+            <td><code>ai-team-postgres</code></td>
+            <td><code>:5432</code> · <code>backend-net</code></td>
+            <td><strong>512 MB</strong></td>
+            <td>1.0</td>
+            <td>PostgreSQL 16 Alpine, <code>shared_buffers=128MB</code>, State &amp; Audit Ledger</td>
+          </tr>
+          <tr>
+            <td><code>ai-team-redis</code></td>
+            <td><code>:6379</code> · <code>backend-net</code></td>
+            <td><strong>192 MB</strong></td>
+            <td>0.5</td>
+            <td>Redis 7 Alpine, <code>maxmemory 128mb</code>, Worker Semaphore &amp; PubSub</td>
+          </tr>
+          <tr>
+            <td><code>ai-team-minio</code></td>
+            <td><code>:9000 / :9001</code> · <code>backend-net</code></td>
+            <td><strong>384 MB</strong></td>
+            <td>0.5</td>
+            <td>S3 Object Storage lưu file upload, SRS, artifacts, test reports, cold checkpoints</td>
+          </tr>
+          <tr>
+            <td><code>ai-team-docker-proxy</code></td>
+            <td><code>:2375</code> · <code>backend-net</code></td>
+            <td><strong>64 MB</strong></td>
+            <td>0.25</td>
+            <td>Lọc API Docker Socket (chỉ cấp quyền tạo/chạy Sandbox Worker)</td>
+          </tr>
+          <tr>
+            <td><code>ai-team-sandbox-*</code> (Max 2)</td>
+            <td><code>sandbox-net</code> (Ephemeral)</td>
+            <td><strong>2048 MB × 2</strong></td>
+            <td>2.0 × 2</td>
+            <td><code>--cap-drop=ALL</code>, Timeout 300s, tự hủy <code>--rm</code> sau build/test</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 07. MÔ HÌNH CƠ SỞ DỮ LIỆU -->
+    <section class="section">
+      <h2 class="section-title"><span class="section-num">07</span> Mô Hình Cơ Sở Dữ Liệu (PostgreSQL 16)</h2>
+      <div class="diagram-card">
+        <div class="diagram-title">Hình 7.1 · Sơ đồ Thực Thể Kết Hợp (ERD) — 9 Bảng Lõi Nền Tảng</div>
+        <div class="diagram-desc">Lưu trữ toàn bộ Project, Task, Agent Definition/Execution, Workflow Run, Approval, Chi phí LLM và Audit Log.</div>
+        <div class="mermaid">
+erDiagram
+  TELEGRAM_USERS ||--o{ PROJECTS : creates
+  PROJECTS ||--o{ TASKS : contains
+  TASKS ||--o{ TASKS : subtasks
+  PROJECTS ||--o{ APPROVAL_REQUESTS : owns
+  TASKS ||--o{ WORKFLOW_RUNS : executes
+  TASKS ||--o{ APPROVAL_REQUESTS : requires
+  TASKS ||--o{ AGENT_EXECUTIONS : runs
+  AGENT_DEFINITIONS ||--o{ AGENT_EXECUTIONS : instantiates
+  WORKFLOW_RUNS ||--o{ AGENT_EXECUTIONS : tracks
+  WORKFLOW_RUNS ||--o{ APPROVAL_REQUESTS : pauses_for
+  AGENT_EXECUTIONS ||--o{ LLM_USAGE_LOGS : incurs
+  PROJECTS ||--o{ LLM_USAGE_LOGS : bills_to
+  PROJECTS ||--o{ AUDIT_LOGS : logs
+
+  TELEGRAM_USERS {
+    bigint telegram_id PK
+    varchar username
+    varchar role
+    boolean is_active
+    uuid active_project_id FK
+    timestamp created_at
+  }
+
+  PROJECTS {
+    uuid id PK
+    varchar code UK
+    varchar name
+    varchar autonomy_mode
+    varchar status
+    varchar workspace_path
+    varchar git_repo_url
+    decimal budget_limit_usd
+    bigint created_by FK
+    timestamp created_at
+  }
+
+  TASKS {
+    uuid id PK
+    uuid project_id FK
+    uuid parent_task_id FK
+    varchar title
+    text description
+    varchar status
+    varchar autonomy_mode_override
+    varchar assigned_team
+    int retry_count
+    int max_retries
+    timestamp created_at
+  }
+
+  AGENT_DEFINITIONS {
+    uuid id PK
+    varchar code UK
+    varchar team
+    varchar role_name
+    text system_prompt
+    jsonb allowed_tools
+    varchar permission_tier
+    varchar default_model_alias
+    varchar fallback_model_alias
+    boolean is_active
+  }
+
+  WORKFLOW_RUNS {
+    uuid id PK
+    uuid task_id FK
+    varchar workflow_template
+    varchar thread_id UK
+    varchar current_node
+    varchar status
+    int loop_count
+    timestamp started_at
+    timestamp updated_at
+  }
+
+  AGENT_EXECUTIONS {
+    uuid id PK
+    uuid task_id FK
+    uuid agent_def_id FK
+    uuid workflow_run_id FK
+    varchar instance_label
+    varchar model_used
+    varchar status
+    text input_summary
+    text output_summary
+    timestamp started_at
+    timestamp finished_at
+  }
+
+  APPROVAL_REQUESTS {
+    uuid id PK
+    uuid project_id FK
+    uuid task_id FK
+    uuid workflow_run_id FK
+    varchar action_type
+    jsonb payload
+    varchar status
+    varchar requested_by_agent
+    bigint decided_by_user FK
+    timestamp expires_at
+    timestamp decided_at
+  }
+
+  LLM_USAGE_LOGS {
+    uuid id PK
+    uuid project_id FK
+    uuid task_id FK
+    uuid execution_id FK
+    varchar provider
+    varchar model_id
+    int prompt_tokens
+    int completion_tokens
+    decimal cost_usd
+    int latency_ms
+    varchar status
+    timestamp created_at
+  }
+
+  AUDIT_LOGS {
+    uuid id PK
+    varchar actor_type
+    varchar actor_id
+    uuid project_id FK
+    varchar action
+    varchar target_resource
+    jsonb details
+    timestamp created_at
+  }
+        </div>
+      </div>
+    </section>
+
+    <!-- 08. QUY TẮC NGHIỆP VỤ & TÁC VỤ TỰ ĐỘNG -->
+    <section class="section">
+      <h2 class="section-title"><span class="section-num">08</span> Quy Tắc Nghiệp Vụ Trọng Yếu (BR-*) &amp; Tác Vụ Tự Động</h2>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Quy Tắc Nghiệp Vụ</h3>
+          <table>
+            <thead>
+              <tr><th>Mã</th><th>Quy tắc</th><th>Cơ chế thực thi</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>BR-01</code></td><td>Không gọi AI cho việc chạy lệnh</td><td>Build, Unit Test, Lint, Git Diff chạy trực tiếp qua Sandbox/CLI.</td></tr>
+              <tr><td><code>BR-02</code></td><td>Chặn vòng lặp vô hạn</td><td>Tối đa 3 vòng sửa lỗi DEV ↔ TEST; vượt ngưỡng chuyển <code>ESCALATED</code>.</td></tr>
+              <tr><td><code>BR-03</code></td><td>Cấm leo thang đặc quyền</td><td>Cấm force-push <code>main</code>; cấm mount <code>docker.sock</code> vào Agent.</td></tr>
+              <tr><td><code>BR-04</code></td><td>Kiểm soát ngân sách</td><td>Cảnh báo tại 80% <code>budget_limit_usd</code>; tạm dừng chờ duyệt tại 100%.</td></tr>
+              <tr><td><code>BR-05</code></td><td>Chống Prompt Injection</td><td>Nội dung file upload luôn bọc trong thẻ dữ liệu không tin cậy.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="card">
+          <h3>Tác Vụ Tự Động (Background Jobs)</h3>
+          <table>
+            <thead>
+              <tr><th>Tác vụ</th><th>Chu kỳ</th><th>Chức năng</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>ApprovalExpirySweep</code></td><td>5 phút</td><td>Đánh dấu <code>EXPIRED</code> yêu cầu duyệt quá hạn và báo Telegram.</td></tr>
+              <tr><td><code>OrphanSandboxReaper</code></td><td>10 phút</td><td>Dọn dẹp Sandbox container treo vượt timeout 300s để thu hồi RAM.</td></tr>
+              <tr><td><code>WorkflowRecoveryScan</code></td><td>Khi khởi động</td><td>Quét <code>WORKFLOW_RUNS</code> đang chạy để khôi phục từ Checkpoint.</td></tr>
+              <tr><td><code>DailyWorkspaceBackup</code></td><td>2h sáng</td><td>Chạy <code>pg_dump</code> và đồng bộ snapshot lên bucket backup của MinIO.</td></tr>
+              <tr><td><code>CheckpointPruner</code></td><td>3h sáng</td><td>Đẩy checkpoint của task đã xong sang MinIO Cold Archive và dọn bảng <code>checkpoints</code>.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    mermaid.initialize({
+      startOnLoad: true,
+      theme: 'base',
+      themeVariables: {
+        primaryColor: '#f8fafc',
+        primaryTextColor: '#0f172a',
+        primaryBorderColor: '#1e3a5f',
+        lineColor: '#334155',
+        secondaryColor: '#f1f5f9',
+        tertiaryColor: '#ffffff',
+        fontFamily: 'Be Vietnam Pro, sans-serif',
+        fontSize: '13px'
+      },
+      flowchart: { curve: 'basis', htmlLabels: true },
+      sequence: { actorMargin: 45, messageMargin: 32, mirrorActors: false }
+    });
+  </script>
+</body>
+</html>

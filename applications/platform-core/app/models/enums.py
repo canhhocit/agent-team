@@ -1,0 +1,56 @@
+from enum import StrEnum
+
+
+class UserRole(StrEnum):
+    OWNER = "OWNER"
+    MAINTAINER = "MAINTAINER"
+    VIEWER = "VIEWER"
+
+
+class AutonomyMode(StrEnum):
+    MODE_A = "A"
+    MODE_B = "B"
+    MODE_C = "C"
+
+
+class ProjectStatus(StrEnum):
+    ACTIVE = "ACTIVE"
+    ARCHIVED = "ARCHIVED"
+
+
+class TaskStatus(StrEnum):
+    QUEUED = "QUEUED"
+    RUNNING = "RUNNING"
+    WAITING_APPROVAL = "WAITING_APPROVAL"
+    PAUSED = "PAUSED"
+    ESCALATED = "ESCALATED"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class WorkflowStatus(StrEnum):
+    WF_QUEUED = "WF_QUEUED"
+    WF_RUNNING = "WF_RUNNING"
+    WF_WAITING_APPROVAL = "WF_WAITING_APPROVAL"
+    WF_PAUSED = "WF_PAUSED"
+    WF_ESCALATED = "WF_ESCALATED"
+    WF_COMPLETED = "WF_COMPLETED"
+    WF_FAILED = "WF_FAILED"
+
+
+class ApprovalStatus(StrEnum):
+    AP_PENDING = "AP_PENDING"
+    AP_APPROVED = "AP_APPROVED"
+    AP_REJECTED = "AP_REJECTED"
+    AP_EXPIRED = "AP_EXPIRED"
+
+
+class PermissionTier(StrEnum):
+    READ_WORKSPACE = "READ_WORKSPACE"
+    WRITE_WORKSPACE = "WRITE_WORKSPACE"
+    RUN_SANDBOX_CMD = "RUN_SANDBOX_CMD"
+    GIT_LOCAL_OP = "GIT_LOCAL_OP"
+    GIT_COMMIT = "GIT_COMMIT"
+    GIT_PUSH = "GIT_PUSH"
+    DEPLOY_OP = "DEPLOY_OP"

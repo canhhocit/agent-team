@@ -1,0 +1,29 @@
+# Secrets & Environment
+.env
+*.pem
+*.key
+
+# Runtime Data
+workspace/*
+!workspace/.gitkeep
+artifacts/*
+!artifacts/.gitkeep
+logs/*
+!logs/.gitkeep
+backups/*
+!backups/.gitkeep
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv-lite/
+.pytest_cache/
+.mypy_cache/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

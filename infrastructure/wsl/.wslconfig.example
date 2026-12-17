@@ -1,0 +1,8 @@
+# Copy to %USERPROFILE%\.wslconfig on Windows 10/11 (16GB RAM host)
+# Then run `wsl --shutdown` in PowerShell and restart Docker Desktop.
+
+[wsl2]
+memory=10GB
+processors=5
+swap=2GB
+localhostForwarding=true

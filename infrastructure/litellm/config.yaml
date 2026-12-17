@@ -1,0 +1,37 @@
+model_list:
+  - model_name: ba-qwen
+    litellm_params:
+      model: openai/9r-grod
+      api_base: os.environ/NINEROUTER_API_BASE
+      api_key: os.environ/NINEROUTER_API_KEY
+
+  - model_name: dev-gpt-120b
+    litellm_params:
+      model: openai/gemini
+      api_base: os.environ/NINEROUTER_API_BASE
+      api_key: os.environ/NINEROUTER_API_KEY
+
+  - model_name: test-gpt-20b
+    litellm_params:
+      model: openai/9r-grod
+      api_base: os.environ/NINEROUTER_API_BASE
+      api_key: os.environ/NINEROUTER_API_KEY
+
+  - model_name: fast-model
+    litellm_params:
+      model: openai/9r-grod
+      api_base: os.environ/NINEROUTER_API_BASE
+      api_key: os.environ/NINEROUTER_API_KEY
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 2
+  timeout: 120
+  fallbacks:
+    - {"ba-qwen": ["dev-gpt-120b", "test-gpt-20b"]}
+    - {"dev-gpt-120b": ["ba-qwen", "test-gpt-20b"]}
+    - {"test-gpt-20b": ["ba-qwen", "dev-gpt-120b"]}
+
+litellm_settings:
+  drop_params: true
+  set_verbose: false

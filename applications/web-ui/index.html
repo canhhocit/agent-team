@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="vi" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI-Team Command Center</title>
+  <link rel="stylesheet" href="/ui/styles.css" />
+</head>
+<body>
+  <div class="bg-grid-overlay"></div>
+
+  <!-- Top Command Header -->
+  <header class="topbar glass-panel">
+    <div class="topbar-left">
+      <div class="brand">
+        <div class="brand-logo">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+            <path d="M2 17l10 5 10-5"></path>
+            <path d="M2 12l10 5 10-5"></path>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">AI-TEAM <span class="badge-pro">COMMAND</span></div>
+          <div class="brand-sub">Multi-Agent SDLC Orchestrator</div>
+        </div>
+      </div>
+
+      <div class="divider-v"></div>
+
+      <!-- Active Project Selector -->
+      <div class="project-switcher">
+        <label class="mono-label" for="projectSelect">DỰ ÁN</label>
+        <select id="projectSelect" class="select-input">
+          <option value="">Đang tải...</option>
+        </select>
+        <button id="btnNewProject" class="btn btn-ghost btn-sm" title="Tạo dự án mới">+ Mới</button>
+      </div>
+
+      <!-- Autonomy Mode Quick Switch -->
+      <div class="mode-switcher" id="modeSwitcher" title="Chế độ tự chủ của dự án">
+        <span class="mono-label">AUTONOMY</span>
+        <div class="segmented-control">
+          <button class="seg-btn" data-mode="A" title="A: Tự động toàn phần (chỉ hỏi khi cần)">A</button>
+          <button class="seg-btn" data-mode="B" title="B: Duyệt SRS trước khi DEV">B</button>
+          <button class="seg-btn" data-mode="C" title="C: Duyệt từng bước">C</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div class="kpi-pill" id="topCostPill" title="Tổng chi phí LLM">
+        <span class="mono-label">COST</span>
+        <span class="mono-val cyan" id="topCostVal">$0.000</span>
+      </div>
+      <div class="status-pill" id="sseStatusPill">
+        <span class="live-dot" id="sseDot"></span>
+        <span class="mono-label" id="sseStatusText">CONNECTING</span>
+      </div>
+      <button id="btnTokenModal" class="btn btn-ghost btn-sm mono-label" title="Cấu hình API Token">🔑 TOKEN</button>
+    </div>
+  </header>
+
+  <!-- Main Shell -->
+  <div class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar glass-panel">
+      <nav class="nav-list" id="mainNav">
+        <button class="nav-item active" data-tab="command">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect></svg>
+          <span>Điều Khiển</span>
+        </button>
+        <button class="nav-item" data-tab="approvals">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>
+          <span>Phê Duyệt</span>
+          <span class="nav-badge hidden" id="approvalBadge">0</span>
+        </button>
+        <button class="nav-item" data-tab="workspace">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+          <span>Workspace</span>
+        </button>
+        <button class="nav-item" data-tab="agents">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a4 4 0 0 1 4 4v2h2a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2V6a4 4 0 0 1 4-4z"></path><circle cx="9" cy="13" r="1"></circle><circle cx="15" cy="13" r="1"></circle></svg>
+          <span>Agents &amp; Models</span>
+        </button>
+        <button class="nav-item" data-tab="observability">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+          <span>Giám Sát &amp; Logs</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+          <span>Cấu Hình .env</span>
+          <span class="nav-badge hidden" id="envSetupBadge">!</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="mini-stat">
+          <span class="mono-label">TASKS</span>
+          <span class="mono-val" id="sideTasksCount">0</span>
+        </div>
+        <div class="mini-stat">
+          <span class="mono-label">EXECS</span>
+          <span class="mono-val" id="sideExecsCount">0</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content Viewport -->
+    <main class="workspace-main">
+      <!-- TAB 1: COMMAND CENTER (3-Column Flow: Input -> Workflow Graph -> Execution & Output) -->
+      <section class="tab-view active" id="tab-command">
+        <div class="command-grid">
+          <!-- Column 1: Prompt & Task Queue -->
+          <div class="col-panel glass-panel">
+            <div class="panel-header">
+              <div>
+                <span class="mono-label accent-cyan">01 / INPUT</span>
+                <h2>Giao Việc Cho AI Team</h2>
+              </div>
+            </div>
+            <form id="taskForm" class="task-form">
+              <input type="text" id="taskTitle" class="text-input" placeholder="Tiêu đề ngắn (VD: Tạo landing page bán hàng)" required />
+              <textarea id="taskDesc" class="textarea-input" rows="4" placeholder="Mô tả chi tiết yêu cầu, tính năng, giao diện mong muốn..."></textarea>
+              <div class="form-row">
+                <select id="taskTeam" class="select-input">
+                  <option value="">Tự động phân tuyến (BA → DEV → TEST)</option>
+                  <option value="BA">Chỉ BA Team</option>
+                  <option value="DEV">DEV Team</option>
+                  <option value="TEST">TEST Team</option>
+                </select>
+                <button type="submit" class="btn btn-primary" id="btnSubmitTask">
+                  <span>Khởi Chạy</span>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
+                </button>
+              </div>
+            </form>
+
+            <div class="panel-subheader">
+              <span class="mono-label">DANH SÁCH TASK</span>
+              <button class="btn-icon" id="btnRefreshTasks" title="Làm mới">↻</button>
+            </div>
+            <div class="task-list scroll-area" id="taskList"></div>
+          </div>
+
+          <!-- Column 2: Live Agent Workflow Graph (Phase 2) -->
+          <div class="col-panel glass-panel">
+            <div class="panel-header">
+              <div>
+                <span class="mono-label accent-indigo">02 / LIVE WORKFLOW GRAPH</span>
+                <h2 id="selectedTaskTitle">Chọn một Task để theo dõi</h2>
+              </div>
+              <div class="task-controls hidden" id="taskControls">
+                <button class="btn btn-ghost btn-sm" id="btnPauseTask">Tạm dừng</button>
+                <button class="btn btn-ghost btn-sm" id="btnResumeTask">Tiếp tục</button>
+                <button class="btn btn-danger btn-sm" id="btnCancelTask">Hủy</button>
+              </div>
+            </div>
+
+            <!-- Interactive SDLC Pipeline Graph -->
+            <div class="workflow-graph" id="workflowGraph">
+              <div class="wf-node" data-node="ba_analysis">
+                <div class="wf-node-dot"></div>
+                <div class="wf-node-info">
+                  <div class="wf-node-title">BA Analysis</div>
+                  <div class="wf-node-sub">Phân tích yêu cầu &amp; SRS</div>
+                </div>
+                <span class="wf-badge">IDLE</span>
+              </div>
+              <div class="wf-connector"><div class="signal-beam"></div></div>
+              <div class="wf-node" data-node="human_approval">
+                <div class="wf-node-dot"></div>
+                <div class="wf-node-info">
+                  <div class="wf-node-title">Approval Gate</div>
+                  <div class="wf-node-sub">Xác nhận triển khai</div>
+                </div>
+                <span class="wf-badge">IDLE</span>
+              </div>
+              <div class="wf-connector"><div class="signal-beam"></div></div>
+              <div class="wf-node" data-node="dev_implementation">
+                <div class="wf-node-dot"></div>
+                <div class="wf-node-info">
+                  <div class="wf-node-title">DEV Implementation</div>
+                  <div class="wf-node-sub">Viết code &amp; tích hợp</div>
+                </div>
+                <span class="wf-badge">IDLE</span>
+              </div>
+              <div class="wf-connector"><div class="signal-beam"></div></div>
+              <div class="wf-node" data-node="test_verification">
+                <div class="wf-node-dot"></div>
+                <div class="wf-node-info">
+                  <div class="wf-node-title">TEST Verification</div>
+                  <div class="wf-node-sub">Kiểm thử &amp; Sandbox QA</div>
+                </div>
+                <span class="wf-badge">IDLE</span>
+              </div>
+            </div>
+
+            <div class="task-meta-bar" id="taskMetaBar">
+              <div class="meta-chip"><span class="mono-label">STATUS</span><span id="metaStatus">—</span></div>
+              <div class="meta-chip"><span class="mono-label">LOOPS</span><span id="metaLoops">0</span></div>
+              <div class="meta-chip"><span class="mono-label">TOKENS</span><span id="metaTokens">0</span></div>
+              <div class="meta-chip"><span class="mono-label">COST</span><span id="metaCost">$0.000</span></div>
+            </div>
+          </div>
+
+          <!-- Column 3: Agent Executions & Output -->
+          <div class="col-panel glass-panel">
+            <div class="panel-header">
+              <div>
+                <span class="mono-label accent-emerald">03 / EXECUTION TRACE</span>
+                <h2>Nhật Ký Từng Agent</h2>
+              </div>
+            </div>
+            <div class="executions-list scroll-area" id="executionsList">
+              <div class="empty-state">Chưa có dữ liệu thực thi. Hãy chọn hoặc tạo mới một Task.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: APPROVALS -->
+      <section class="tab-view" id="tab-approvals">
+        <div class="glass-panel full-panel">
+          <div class="panel-header">
+            <div>
+              <span class="mono-label accent-amber">HUMAN-IN-THE-LOOP</span>
+              <h2>Hàng Đợi Phê Duyệt</h2>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btnRefreshApprovals">↻ Làm mới</button>
+          </div>
+          <div id="approvalsList" class="approvals-grid scroll-area"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: WORKSPACE BROWSER -->
+      <section class="tab-view" id="tab-workspace">
+        <div class="workspace-split">
+          <div class="glass-panel file-tree-panel">
+            <div class="panel-header">
+              <div>
+                <span class="mono-label accent-cyan">FILESYSTEM</span>
+                <h2>Tệp Dự Án</h2>
+              </div>
+              <button class="btn-icon" id="btnRefreshFiles" title="Làm mới">↻</button>
+            </div>
+            <div id="fileTree" class="file-tree scroll-area"></div>
+          </div>
+          <div class="glass-panel file-viewer-panel">
+            <div class="panel-header">
+              <div>
+                <span class="mono-label" id="viewerPathLabel">CHƯA CHỌN FILE</span>
+                <h2 id="viewerTitle">Xem trước Code / HTML</h2>
+              </div>
+              <div class="viewer-actions">
+                <button class="btn btn-ghost btn-sm hidden" id="btnTogglePreview">Xem Preview HTML</button>
+              </div>
+            </div>
+            <div class="viewer-body scroll-area" id="viewerBody">
+              <div class="empty-state">Chọn một file ở danh sách bên trái để xem nội dung.</div>
+            </div>
+            <iframe id="htmlPreviewFrame" class="preview-iframe hidden" sandbox="allow-scripts"></iframe>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: AGENTS & MODELS (Phase 2 Config Editor) -->
+      <section class="tab-view" id="tab-agents">
+        <div class="glass-panel full-panel">
+          <div class="panel-header">
+            <div>
+              <span class="mono-label accent-indigo">PHASE 2 / TEAM CONFIGURATION</span>
+              <h2>Cấu Hình Đội Ngũ Agent &amp; Models</h2>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btnRefreshAgents">↻ Tải lại</button>
+          </div>
+          <div id="agentsGrid" class="agents-grid scroll-area"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: OBSERVABILITY & LOGS -->
+      <section class="tab-view" id="tab-observability">
+        <div class="obs-layout">
+          <div class="kpi-row">
+            <div class="glass-panel kpi-card">
+              <span class="mono-label">TỔNG DỰ ÁN</span>
+              <div class="kpi-big" id="obsProjects">0</div>
+            </div>
+            <div class="glass-panel kpi-card">
+              <span class="mono-label">TỔNG TASK</span>
+              <div class="kpi-big" id="obsTasks">0</div>
+            </div>
+            <div class="glass-panel kpi-card">
+              <span class="mono-label">LƯỢT AGENT CHẠY</span>
+              <div class="kpi-big" id="obsExecs">0</div>
+            </div>
+            <div class="glass-panel kpi-card">
+              <span class="mono-label">TỔNG CHI PHÍ LLM</span>
+              <div class="kpi-big cyan" id="obsCost">$0.0000</div>
+            </div>
+          </div>
+
+          <div class="glass-panel logs-panel">
+            <div class="panel-header">
+              <div>
+                <span class="mono-label">AUDIT TRAIL</span>
+                <h2>Nhật Ký Hệ Thống Gần Nhất</h2>
+              </div>
+              <button class="btn btn-ghost btn-sm" id="btnRefreshLogs">↻ Làm mới</button>
+            </div>
+            <div class="logs-table-wrap scroll-area">
+              <table class="logs-table">
+                <thead>
+                  <tr>
+                    <th>Thời gian</th>
+                    <th>Actor</th>
+                    <th>Hành động</th>
+                    <th>Đối tượng</th>
+                  </tr>
+                </thead>
+                <tbody id="logsTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+      <!-- TAB 6: .ENV SETTINGS -->
+      <section class="tab-view" id="tab-settings">
+        <div class="glass-panel full-panel">
+          <div class="panel-header">
+            <div>
+              <span class="mono-label accent-cyan">ENVIRONMENT &amp; SECRETS</span>
+              <h2>Cấu Hình .env Trực Tiếp (Không Cần Sửa Tay)</h2>
+              <div class="brand-sub" id="envPathHint">Đường dẫn: .env</div>
+            </div>
+            <div class="task-controls">
+              <button class="btn btn-ghost btn-sm" id="btnReloadEnv">↻ Tải lại</button>
+              <button class="btn btn-primary btn-sm" id="btnSaveEnv">Lưu .env &amp; Áp dụng ngay</button>
+            </div>
+          </div>
+          <div id="envSettingsGrid" class="settings-grid scroll-area"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal: Token / Auth -->
+  <div class="modal-backdrop hidden" id="tokenModal">
+    <div class="modal-card glass-panel">
+      <div class="modal-header">
+        <h3>Kết nối Platform Core</h3>
+        <button class="btn-icon" id="closeTokenModal">✕</button>
+      </div>
+      <p class="modal-desc">Nhập <code>INTERNAL_API_TOKEN</code> (trong file <code>.env</code>) để xác thực phiên làm việc cá nhân.</p>
+      <input type="password" id="tokenInput" class="text-input" placeholder="Nhập INTERNAL_API_TOKEN..." />
+      <div class="modal-actions">
+        <button class="btn btn-primary" id="saveTokenBtn">Lưu &amp; Kết nối</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: New Project -->
+  <div class="modal-backdrop hidden" id="projectModal">
+    <div class="modal-card glass-panel">
+      <div class="modal-header">
+        <h3>Tạo Dự Án Mới</h3>
+        <button class="btn-icon" id="closeProjectModal">✕</button>
+      </div>
+      <form id="newProjectForm" class="modal-form">
+        <label class="mono-label">MÃ DỰ ÁN (a-z, 0-9, -, _)</label>
+        <input type="text" id="newProjCode" class="text-input" placeholder="vd: landing-shop" pattern="^[a-z0-9][a-z0-9_-]*$" required />
+        <label class="mono-label">TÊN DỰ ÁN</label>
+        <input type="text" id="newProjName" class="text-input" placeholder="vd: Landing Page Bán Hàng" required />
+        <label class="mono-label">MÔ TẢ</label>
+        <textarea id="newProjDesc" class="textarea-input" rows="2" placeholder="Mô tả ngắn mục tiêu dự án..."></textarea>
+        <label class="mono-label">CHẾ ĐỘ TỰ CHỦ</label>
+        <select id="newProjMode" class="select-input">
+          <option value="A">Mode A — Tự động hoàn toàn</option>
+          <option value="B">Mode B — Duyệt SRS trước khi DEV</option>
+          <option value="C">Mode C — Duyệt mọi bước quan trọng</option>
+        </select>
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary">Tạo Dự Án</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+  <script type="module" src="/ui/app.js"></script>
+</body>
+</html>
