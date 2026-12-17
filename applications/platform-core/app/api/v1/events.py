@@ -19,6 +19,7 @@ async def _event_stream() -> AsyncGenerator[str, None]:
     settings = get_settings()
     redis_client: Any | None = None
     pubsub = None
+    local_subscription: AsyncGenerator[str, None] | None = None
     use_redis = False
 
     if settings.redis_url:
@@ -53,16 +54,18 @@ async def _event_stream() -> AsyncGenerator[str, None]:
                     yield ": keepalive\n\n"
                     await asyncio.sleep(1.0)
         else:
-            sub = get_event_bus().subscribe()
+            local_subscription = get_event_bus().subscribe()
             while True:
                 try:
-                    data = await asyncio.wait_for(sub.__anext__(), timeout=15.0)
+                    data = await asyncio.wait_for(local_subscription.__anext__(), timeout=15.0)
                     yield f"data: {data}\n\n"
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
     except asyncio.CancelledError:
         return
     finally:
+        if local_subscription is not None:
+            await local_subscription.aclose()
         if pubsub is not None:
             try:
                 await pubsub.unsubscribe(EVENT_CHANNEL)

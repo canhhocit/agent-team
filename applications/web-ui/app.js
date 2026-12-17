@@ -6,6 +6,8 @@ const state = {
   activeProjectCode: localStorage.getItem("aiteam_active_project") || "",
   tasks: [],
   selectedTaskId: null,
+  selectedExecutions: [],
+  liveExecutionEvents: [],
   models: [],
   agents: [],
   approvals: [],
@@ -84,6 +86,24 @@ function connectSSE() {
         toast(`Hoàn thành task (${data.project_code || ""})`);
       } else if (data.type === "TASK_FAILED") {
         toast(`Task lỗi: ${data.error || ""}`, true);
+      }
+      if (data.type === "EXECUTION_LOG") {
+        state.liveExecutionEvents.unshift(data);
+        state.liveExecutionEvents = state.liveExecutionEvents.slice(0, 50);
+        $("taskEventAnnouncement").textContent =
+          `${data.agent_code || "Workflow"} ${data.status || "updated"}. ${data.message || ""}`;
+        if (data.task_id === state.selectedTaskId) {
+          renderExecutions(state.selectedExecutions);
+        }
+        return;
+      }
+      if (data.type === "TASK_STATUS") {
+        $("taskEventAnnouncement").textContent = `Task status: ${data.status || "updated"}.`;
+        await Promise.all([loadTasks(), loadMetrics()]);
+        if (state.selectedTaskId === data.task_id) {
+          await loadTaskDetails(state.selectedTaskId);
+        }
+        return;
       }
       await Promise.all([loadTasks(), loadApprovals(), loadMetrics()]);
       if (state.selectedTaskId) await loadTaskDetails(state.selectedTaskId);
@@ -169,6 +189,7 @@ async function selectTask(taskId) {
 async function loadTaskDetails(taskId) {
   const data = await api(`/tasks/${taskId}/details`);
   const { task, workflow_run: wf, executions, usage } = data;
+  state.selectedExecutions = executions;
   $("selectedTaskTitle").textContent = task.title;
   $("taskControls").classList.remove("hidden");
   $("metaStatus").textContent = task.status;
@@ -209,11 +230,24 @@ function renderWorkflowGraph(taskStatus, currentNode) {
 
 function renderExecutions(executions) {
   const box = $("executionsList");
-  if (!executions.length) {
+  const liveEvents = state.liveExecutionEvents
+    .filter((event) => event.task_id === state.selectedTaskId)
+    .map(
+      (event) => `
+    <div class="exec-card">
+      <div class="exec-head">
+        <span class="exec-agent">${escapeHtml(event.agent_code || "workflow")}</span>
+        <span class="status-badge st-${escapeHtml(event.status)}">${escapeHtml(event.status)}</span>
+      </div>
+      <div class="exec-output">${escapeHtml(event.message || "")}</div>
+      <div class="exec-model">${event.timestamp ? new Date(event.timestamp).toLocaleTimeString("vi-VN") : ""}</div>
+    </div>`
+    );
+  if (!executions.length && !liveEvents.length) {
     box.innerHTML = `<div class="empty-state">Chưa có agent nào chạy cho task này.</div>`;
     return;
   }
-  box.innerHTML = executions
+  const executionCards = executions
     .map(
       (ex) => `
     <div class="exec-card">
@@ -226,6 +260,7 @@ function renderExecutions(executions) {
     </div>`
     )
     .join("");
+  box.innerHTML = [...liveEvents, executionCards].join("");
 }
 
 /* ---------------- Approvals ---------------- */

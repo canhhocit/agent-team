@@ -4,6 +4,13 @@ $VenvDir = Join-Path $RepoRoot ".venv-lite"
 $CoreDir = Join-Path $RepoRoot "applications\platform-core"
 $DataDir = Join-Path $RepoRoot "data"
 $EnvFile = Join-Path $RepoRoot ".env"
+$Python = (Get-Command python -ErrorAction Stop).Source
+$Uv = Get-Command uv -ErrorAction SilentlyContinue
+
+& $Python -c "import sys; assert sys.version_info >= (3, 11), 'Python 3.11+ is required'"
+if ($LASTEXITCODE -ne 0) {
+    throw "Python 3.11 or newer is required."
+}
 
 if (-not (Test-Path $DataDir)) {
     New-Item -ItemType Directory -Path $DataDir | Out-Null
@@ -11,8 +18,23 @@ if (-not (Test-Path $DataDir)) {
 
 if (-not (Test-Path (Join-Path $VenvDir "Scripts\python.exe"))) {
     Write-Host "[AI-Team Lite] Creating Python virtual environment (.venv-lite)..." -ForegroundColor Cyan
-    python -m venv $VenvDir
-    & (Join-Path $VenvDir "Scripts\pip.exe") install -e $CoreDir
+    if ($Uv) {
+        & $Uv.Source venv $VenvDir --python $Python
+        if ($LASTEXITCODE -ne 0) {
+            throw "uv could not create the Lite virtual environment."
+        }
+        & $Uv.Source pip install --no-cache --python (Join-Path $VenvDir "Scripts\python.exe") -e $CoreDir
+    }
+    else {
+        & $Python -m venv $VenvDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "Python could not create the Lite virtual environment."
+        }
+        & (Join-Path $VenvDir "Scripts\python.exe") -m pip install --no-cache-dir -e $CoreDir
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "Lite dependencies could not be installed."
+    }
 }
 
 # Load .env if it exists (still works even if .env does not exist yet!)
@@ -45,8 +67,14 @@ if (-not $env:ENV_FILE_PATH) {
 if (-not (Test-Path Env:LITELLM_URL)) {
     $env:LITELLM_URL = ""
 }
+if (-not $env:CLEANUP_ROOT -or $env:CLEANUP_ROOT -eq ".") {
+    $env:CLEANUP_ROOT = $RepoRoot
+}
+if (-not $env:MAX_CONCURRENT_LLM_REQUESTS) {
+    $env:MAX_CONCURRENT_LLM_REQUESTS = "1"
+}
 
 Write-Host "[AI-Team Lite] Starting Web Command Center at http://127.0.0.1:8000" -ForegroundColor Green
 Start-Process "http://127.0.0.1:8000"
 Set-Location $CoreDir
-& (Join-Path $VenvDir "Scripts\uvicorn.exe") app.main:app --host 127.0.0.1 --port 8000
+& (Join-Path $VenvDir "Scripts\uvicorn.exe") app.main:app --host 127.0.0.1 --port 8000 --workers 1

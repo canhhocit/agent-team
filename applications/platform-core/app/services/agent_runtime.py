@@ -1,10 +1,14 @@
+from collections.abc import Awaitable, Callable
 import uuid
 from datetime import datetime, timezone
+from typing import Any
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import PermissionTier
 from app.models.tables import AgentDefinition, AgentExecution
+from app.services.event_bus import get_event_bus
 from app.services.llm_gateway import LLMGatewayClient
 
 TIER_RANK: dict[str, int] = {
@@ -34,8 +38,18 @@ def check_permission(agent_def: AgentDefinition, required_tier: PermissionTier) 
 class AgentRuntime:
     """Executes lightweight AsyncIO agent turns and records execution telemetry."""
 
-    def __init__(self, gateway: LLMGatewayClient | None = None) -> None:
+    def __init__(
+        self,
+        gateway: LLMGatewayClient | None = None,
+        event_publisher: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> None:
         self.gateway = gateway or LLMGatewayClient()
+        self.event_publisher = event_publisher or get_event_bus().publish
+
+    async def publish_event(self, payload: dict[str, Any]) -> None:
+        await self.event_publisher(
+            {"timestamp": datetime.now(timezone.utc).isoformat(), **payload}
+        )
 
     async def require_permission(
         self,
@@ -85,6 +99,16 @@ class AgentRuntime:
         )
         db.add(execution)
         await db.flush()
+        await self.publish_event(
+            {
+                "type": "EXECUTION_LOG",
+                "task_id": str(task_id),
+                "execution_id": str(execution.id),
+                "agent_code": agent_code,
+                "status": "RUNNING",
+                "message": f"{agent_code} started.",
+            }
+        )
 
         try:
             result = await self.gateway.chat_completion(
@@ -104,6 +128,16 @@ class AgentRuntime:
             execution.output_summary = result["content"][:1000]
             execution.finished_at = datetime.now(timezone.utc)
             await db.flush()
+            await self.publish_event(
+                {
+                    "type": "EXECUTION_LOG",
+                    "task_id": str(task_id),
+                    "execution_id": str(execution.id),
+                    "agent_code": agent_code,
+                    "status": "COMPLETED",
+                    "message": result["content"][:240],
+                }
+            )
             return {
                 "execution_id": str(execution.id),
                 "agent_code": agent_code,
@@ -116,4 +150,14 @@ class AgentRuntime:
             execution.output_summary = str(exc)[:500]
             execution.finished_at = datetime.now(timezone.utc)
             await db.flush()
+            await self.publish_event(
+                {
+                    "type": "EXECUTION_LOG",
+                    "task_id": str(task_id),
+                    "execution_id": str(execution.id),
+                    "agent_code": agent_code,
+                    "status": "FAILED",
+                    "message": "Agent execution failed.",
+                }
+            )
             raise

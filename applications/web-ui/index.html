@@ -55,8 +55,9 @@
       </div>
       <div class="status-pill" id="sseStatusPill">
         <span class="live-dot" id="sseDot"></span>
-        <span class="mono-label" id="sseStatusText">CONNECTING</span>
+        <span class="mono-label" id="sseStatusText" role="status" aria-live="polite" aria-atomic="true">CONNECTING</span>
       </div>
+      <span id="taskEventAnnouncement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
       <button id="btnTokenModal" class="btn btn-ghost btn-sm mono-label" title="Cấu hình API Token">🔑 TOKEN</button>
     </div>
   </header>

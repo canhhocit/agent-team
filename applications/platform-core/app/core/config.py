@@ -4,6 +4,18 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _default_cleanup_root() -> Path:
+    config_path = Path(__file__).resolve()
+    for parent in config_path.parents:
+        if (
+            (parent / "applications" / "platform-core").is_dir()
+            and (parent / "logs").is_dir()
+            and (parent / "artifacts").is_dir()
+        ):
+            return parent
+    return Path.cwd()
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -33,7 +45,14 @@ class Settings(BaseSettings):
     ninerouter_api_key: str = ""
     telegram_bot_token: str = ""
     telegram_allowed_user_ids: str = ""
-    max_concurrent_llm_requests: int = 5
+    max_concurrent_llm_requests: int = Field(default=1, ge=1, le=10)
+
+    local_event_queue_maxsize: int = Field(default=100, ge=1, le=10000)
+    cleanup_enabled: bool = True
+    cleanup_root: Path = Field(default_factory=_default_cleanup_root)
+    cleanup_max_age_days: int = Field(default=7, ge=1)
+    cleanup_max_size_mb: int = Field(default=100, ge=1)
+    cleanup_interval_hours: int = Field(default=24, ge=1)
 
     docker_proxy_url: str = ""
     sandbox_enabled: bool = False

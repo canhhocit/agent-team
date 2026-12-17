@@ -34,7 +34,7 @@ class WorkflowRunner:
         self._checkpointer_cm = None
         self.checkpointer = None
         self.redis: Any | None = None
-        self.runtime = AgentRuntime()
+        self.runtime = AgentRuntime(event_publisher=self._publish)
         self.graph = None
 
     @classmethod
@@ -82,6 +82,10 @@ class WorkflowRunner:
             await self._checkpointer_cm.__aexit__(None, None, None)
         if self.redis is not None:
             await self.redis.aclose()
+
+    async def _discard_lite_checkpoint(self, thread_id: str) -> None:
+        if isinstance(self.checkpointer, MemorySaver):
+            await self.checkpointer.adelete_thread(thread_id)
 
     async def _publish(self, payload: dict) -> None:
         await get_event_bus().publish(payload)
@@ -136,6 +140,15 @@ class WorkflowRunner:
             }
             user_id = notify_user_id or project.created_by
 
+        await self._publish(
+            {
+                "type": "TASK_STATUS",
+                "task_id": str(task_id),
+                "project_code": project.code,
+                "status": TaskStatus.RUNNING.value,
+                "message": "Workflow started.",
+            }
+        )
         try:
             result = await self.graph.ainvoke(
                 init_state,
@@ -162,6 +175,15 @@ class WorkflowRunner:
             wf.status = WorkflowStatus.WF_RUNNING.value
             await db.commit()
 
+        await self._publish(
+            {
+                "type": "TASK_STATUS",
+                "task_id": str(task.id),
+                "project_code": project.code,
+                "status": TaskStatus.RUNNING.value,
+                "message": "Workflow resumed.",
+            }
+        )
         try:
             result = await self.graph.ainvoke(
                 Command(resume=decision),
@@ -255,6 +277,7 @@ class WorkflowRunner:
                     "final_report": result.get("final_report", "")[:1200],
                 }
             )
+            await self._discard_lite_checkpoint(wf.thread_id)
 
     async def _mark_failed(
         self,
@@ -279,3 +302,5 @@ class WorkflowRunner:
                 "error": error[:600],
             }
         )
+        if wf:
+            await self._discard_lite_checkpoint(wf.thread_id)

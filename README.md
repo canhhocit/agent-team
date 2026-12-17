@@ -37,7 +37,10 @@ AI-Team là workspace nghiên cứu về cách tổ chức nhiều agent để x
 |---|---|
 | Điều phối BA → DEV → QA | Có; LangGraph với phân loại độ phức tạp để điều chỉnh luồng |
 | Chế độ tự chủ | A/B/C với các điểm phê duyệt khác nhau |
-| Lưu trữ nhẹ | SQLite và event bus trong tiến trình mặc định |
+| Lite runtime | Một Uvicorn worker; SQLite WAL/NORMAL, không giữ pool kết nối; checkpoint task kết thúc được giải phóng |
+| Real-time | SSE đẩy trạng thái task và log thực thi agent tới Web UI |
+| Dọn ổ đĩa | Dọn `logs/` và `artifacts/` theo retention; mặc định 7 ngày / tổng 100 MB |
+| RAM tham chiếu | 110.2 MiB working set khi idle trong smoke test Windows; chưa phải peak hoặc giới hạn cứng |
 | Gọi mô hình | LiteLLM hoặc provider trực tiếp được cấu hình |
 | Ghi source nhiều file | Có giới hạn kích thước và kiểm tra đường dẫn |
 | QA dựa trên bằng chứng | Có backend Docker opt-in; preset hiện tại dành cho Python 3.11, FastAPI và pytest |
@@ -140,7 +143,7 @@ agent-team/
 │   └── postgres/
 ├── workspace/                # Project workspaces (runtime data)
 ├── artifacts/                # Generated artifacts (runtime data)
-├── backups/                  # Backups (runtime data)
+├── backups/                  # Placeholder; Lite rollback uses local Git commits
 ├── .env.example              # Safe configuration template
 └── run-local.ps1             # Lightweight Windows launcher
 ```
@@ -176,7 +179,7 @@ Chép các giá trị được in ra vào `.env`, sau đó chạy:
 .\run-local.ps1
 ```
 
-Lần đầu chạy, script tự tạo `.venv-lite` và cài core dependencies. Lite dùng SQLite tại `data/aiteam.db`, lưu project dưới `workspace/` và không khởi động Docker hay các service phụ.
+Lần đầu chạy, script ưu tiên `uv` nếu có; nếu không sẽ dùng `pip`. Nó tạo `.venv-lite`, cài core dependencies không lưu cache và chạy **một Uvicorn worker**. Lite dùng SQLite WAL tại `data/aiteam.db`, lưu project dưới `workspace/`, dọn log/artifact cũ theo cấu hình và không khởi động Docker hay các service phụ.
 
 | Điểm truy cập | Địa chỉ |
 |---|---|
@@ -216,6 +219,13 @@ Các giá trị mẫu nằm trong `.env.example`. Không commit `.env` thật.
 | `INTERNAL_API_TOKEN` | Bảo vệ API nội bộ và UI | Thay giá trị mẫu |
 | `FERNET_SECRET_KEY` | Mã hóa giá trị cấu hình nhạy cảm | Tạo khóa hợp lệ riêng |
 | `TELEGRAM_BOT_TOKEN` | Bật Telegram bot | Không cần cho Lite Web UI |
+| `MAX_CONCURRENT_LLM_REQUESTS` | Giới hạn đồng thời để giảm RAM đỉnh | `1` trong `.env.example` |
+| `LOCAL_EVENT_QUEUE_MAXSIZE` | Số event tối đa giữ cho mỗi SSE client | `100`; event cũ nhất bị bỏ khi đầy |
+| `CLEANUP_ENABLED` | Bật dọn `logs/` và `artifacts/` | `true` |
+| `CLEANUP_MAX_AGE_DAYS` | Tuổi tối đa của file | `7`; file cũ bị xóa trước |
+| `CLEANUP_MAX_SIZE_MB` | Ngân sách tổng cho hai thư mục | `100` MB |
+| `CLEANUP_INTERVAL_HOURS` | Chu kỳ dọn tự động | `24` |
+| `CLEANUP_ROOT` | Thư mục gốc chứa logs/artifacts | Tự nhận diện; launcher Lite đặt về repository root |
 | `SANDBOX_ENABLED` | Cho phép QA gọi Docker runner | `false` |
 | `SANDBOX_HOST_WORKSPACE_ROOT` | Workspace path phía Docker daemon | Bắt buộc nếu bật sandbox |
 | `SANDBOX_TIMEOUT_SEC`, `SANDBOX_MEMORY_MB`, `SANDBOX_CPU_COUNT` | Giới hạn runner | Mặc định 300 giây, 768 MiB, 1 CPU |

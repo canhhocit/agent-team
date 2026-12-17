@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from app.core.logging import configure_logging
 from app.core.security import verify_internal_token
 from app.db.base import Base
 from app.db.session import engine
+from app.services.cleanup_service import CleanupService
 from app.services.workflow_runner import WorkflowRunner
 
 logger = structlog.get_logger(__name__)
@@ -33,20 +35,42 @@ def _resolve_web_ui_dir() -> Path | None:
 async def lifespan(app: FastAPI):
     settings = get_settings()
     configure_logging(settings.log_level)
-    if settings.database_url.startswith("sqlite"):
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-    if settings.minio_endpoint:
-        try:
-            from app.services.storage_s3 import MinIOArtifactStorage
-
-            await MinIOArtifactStorage().ensure_buckets()
-        except Exception as exc:
-            logger.warning("minio_storage_unavailable", error=str(exc))
     runner = WorkflowRunner.get()
-    await runner.startup()
-    yield
-    await runner.shutdown()
+    cleanup_task: asyncio.Task | None = None
+    try:
+        if settings.database_url.startswith("sqlite"):
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+        if settings.minio_endpoint:
+            try:
+                from app.services.storage_s3 import MinIOArtifactStorage
+
+                await MinIOArtifactStorage().ensure_buckets()
+            except Exception as exc:
+                logger.warning("minio_storage_unavailable", error=str(exc))
+        await runner.startup()
+        if settings.cleanup_enabled:
+            cleanup_task = asyncio.create_task(
+                CleanupService(
+                    root=settings.cleanup_root,
+                    max_age_days=settings.cleanup_max_age_days,
+                    max_size_mb=settings.cleanup_max_size_mb,
+                    interval_hours=settings.cleanup_interval_hours,
+                ).run_forever(),
+                name="ai-team-cleanup",
+            )
+        yield
+    finally:
+        if cleanup_task is not None:
+            cleanup_task.cancel()
+            try:
+                await cleanup_task
+            except asyncio.CancelledError:
+                pass
+        try:
+            await runner.shutdown()
+        finally:
+            await engine.dispose()
 
 
 app = FastAPI(

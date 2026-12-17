@@ -39,6 +39,11 @@ def test_default_settings_use_lite_services(monkeypatch):
     assert settings.docker_proxy_url == ""
     assert settings.sandbox_enabled is False
     assert settings.sandbox_host_workspace_root == ""
+    assert settings.max_concurrent_llm_requests == 1
+    assert settings.local_event_queue_maxsize == 100
+    assert settings.cleanup_enabled is True
+    assert settings.cleanup_max_age_days == 7
+    assert settings.cleanup_max_size_mb == 100
 
 
 async def test_event_stream_uses_local_bus_without_redis(monkeypatch):

@@ -270,7 +270,27 @@ async def run_test_team(
         agent_code="test_automation",
         required_tier=PermissionTier.RUN_SANDBOX_CMD,
     )
+    await runtime.publish_event(
+        {
+            "type": "EXECUTION_LOG",
+            "task_id": state["task_id"],
+            "project_code": state["project_code"],
+            "agent_code": "test_automation",
+            "status": "RUNNING",
+            "message": "QA started.",
+        }
+    )
     result = await backend.execute(state["project_code"])
+    await runtime.publish_event(
+        {
+            "type": "EXECUTION_LOG",
+            "task_id": state["task_id"],
+            "project_code": state["project_code"],
+            "agent_code": "test_automation",
+            "status": result.status.value,
+            "message": result.summary[:240],
+        }
+    )
     report_lines = [f"QA status: {result.status.value}", result.summary]
     if result.exit_code is not None:
         report_lines.append(f"Exit code: {result.exit_code}")
