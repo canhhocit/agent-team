@@ -105,6 +105,133 @@ def _parse_clarification_json(content: str) -> dict:
     return {}
 
 
+def should_generate_api_contract(state: SDLCState) -> bool:
+    if str(state.get("complexity", "MEDIUM")).upper() == "SMALL":
+        return False
+    goal = str(state.get("goal", "")).casefold()
+    srs = str(state.get("srs_document", "")).casefold()
+    paths = [str(path).replace("\\", "/").casefold() for path in state.get("planned_files", [])]
+
+    def contains_term(text: str, term: str) -> bool:
+        return re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text) is not None
+
+    backend = any(
+        contains_term(goal, term) or contains_term(srs, term)
+        for term in ("backend", "api", "endpoint", "server", "fastapi", "django", "flask", "service", "route")
+    ) or any(
+        any(part in path for part in ("/backend/", "/server/", "/api/"))
+        or path.endswith(".py")
+        for path in paths
+    )
+    frontend = any(
+        contains_term(goal, term) or contains_term(srs, term)
+        for term in (
+            "frontend",
+            "front-end",
+            "web ui",
+            "browser",
+            "interface",
+            "ui",
+            "html",
+            "css",
+            "javascript",
+            "typescript",
+        )
+    ) or any(
+        any(part in path for part in ("/frontend/", "/web-ui/", "/static/", "/templates/"))
+        or Path(path).suffix in {".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte"}
+        for path in paths
+    )
+    return backend and frontend
+
+
+def _validate_api_contract(value: dict) -> dict:
+    endpoints = value.get("endpoints")
+    if not isinstance(endpoints, list) or len(endpoints) > 40:
+        raise ValueError("API contract must contain an endpoints array with at most 40 entries.")
+    normalized = []
+    for endpoint in endpoints:
+        if not isinstance(endpoint, dict):
+            raise ValueError("Each API contract endpoint must be an object.")
+        method = endpoint.get("method")
+        path = endpoint.get("path")
+        request_schema = endpoint.get("request_schema", {})
+        response_schema = endpoint.get("response_schema", {})
+        error_codes = endpoint.get("error_codes", [])
+        if (
+            not isinstance(method, str)
+            or not re.fullmatch(r"[A-Za-z]{3,10}", method)
+            or not isinstance(path, str)
+            or not path.startswith("/")
+            or len(path) > 300
+            or not isinstance(request_schema, dict)
+            or not isinstance(response_schema, dict)
+            or not isinstance(error_codes, list)
+            or not all(isinstance(code, (str, int)) for code in error_codes)
+        ):
+            raise ValueError("API contract endpoint fields are invalid.")
+        auth_required = endpoint.get("auth_required")
+        if not isinstance(auth_required, bool):
+            raise ValueError("API contract auth_required must be a boolean.")
+        normalized.append(
+            {
+                "method": method.upper(),
+                "path": path,
+                "request_schema": request_schema,
+                "response_schema": response_schema,
+                "error_codes": [str(code)[:64] for code in error_codes[:20]],
+                "auth_required": auth_required,
+            }
+        )
+    return {"endpoints": normalized}
+
+
+async def generate_api_contract(
+    state: SDLCState,
+    runtime: AgentRuntime,
+    db: AsyncSession,
+) -> dict | None:
+    if not should_generate_api_contract(state):
+        return None
+    project_id = uuid.UUID(state["project_id"])
+    task_id = uuid.UUID(state["task_id"])
+    workflow_run_id = uuid.UUID(state["workflow_run_id"])
+    source_dir = Path(ensure_project_workspace(state["project_code"])) / "source"
+    repo_context = await asyncio.to_thread(build_repo_context, source_dir, state["goal"])
+    response = await runtime.run_agent(
+        db,
+        agent_code="ba_system",
+        project_id=project_id,
+        task_id=task_id,
+        workflow_run_id=workflow_run_id,
+        prompt=(
+            "Produce one concise API contract shared by backend and frontend implementers. "
+            "Return only JSON with this shape: "
+            '{"endpoints":[{"method":"GET","path":"/example",'
+            '"request_schema":{},"response_schema":{},"error_codes":[],"auth_required":false}]}. '
+            "Use only endpoints required by the SRS; do not invent unrelated endpoints. "
+            "Use an empty object for a schema that has no fields.\n\n"
+            f"[Task]\n{state['goal'][:4000]}\n\n"
+            f"[SRS]\n{state.get('srs_document', '')[:12000]}\n\n"
+            f"[Repository context]\n{repo_context[:7000]}"
+        ),
+    )
+    parsed = _parse_clarification_json(str(response.get("content", "")))
+    contract = _validate_api_contract(parsed)
+    if not contract["endpoints"]:
+        raise ValueError("API contract generation returned no endpoints for a cross-layer task.")
+    return contract
+
+
+def _api_contract_prompt_section(contract: dict | None) -> str:
+    if not contract:
+        return ""
+    return (
+        "\n\n[Shared API contract - follow these exact methods, paths, and JSON fields]\n"
+        + json.dumps(contract, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
 def _extract_feature_list(srs: str) -> list[dict]:
     features: list[dict] = []
     current: dict | None = None
@@ -492,6 +619,7 @@ async def run_dev_team(
         bugs_context = "\n\nFix these reported bugs:\n" + "\n".join(f"- {b}" for b in state["bugs"])
 
     spec_ctx = state.get("srs_summary", state["goal"])
+    api_contract_section = _api_contract_prompt_section(state.get("api_contract"))
     arch_summary = ""
     be_summary = ""
     review_notes = "Skipped for SMALL task"
@@ -502,7 +630,7 @@ async def run_dev_team(
             prompt=(
                 f"Implement the complete frontend as a single self-contained HTML file (inline CSS/JS) "
                 f"inside a ```html code block on branch {branch}.\nGoal: {state['goal']}\nSpec:\n{spec_ctx}{bugs_context}"
-                f"{repo_context_section}{patch_guidance}"
+                f"{repo_context_section}{api_contract_section}{patch_guidance}"
             ),
         )
     else:
@@ -522,14 +650,14 @@ async def run_dev_team(
             )
         backend_prompt = (
             f"Implement the backend on branch {branch} based on:\n{arch['content']}"
-            f"{repo_context_section}{bugs_context}{patch_guidance}\n"
+            f"{repo_context_section}{api_contract_section}{bugs_context}{patch_guidance}\n"
             "Return each complete source or test file as a fenced block in this exact format:\n"
             "```file path=relative/path\nfile contents\n```\n"
             f"Use only paths inside the project source directory. Include tests when appropriate.{test_guidance}"
         )
         frontend_prompt = (
             f"Implement the frontend on branch {branch} based on:\n{arch['content']}"
-            f"{repo_context_section}{bugs_context}{patch_guidance}\n"
+            f"{repo_context_section}{api_contract_section}{bugs_context}{patch_guidance}\n"
             "Return each complete frontend source or test file as a fenced block in this exact format:\n"
             "```file path=relative/path\nfile contents\n```\n"
             "Use only paths inside the project source directory."
@@ -734,7 +862,9 @@ async def run_test_team(
             "summary": result.summary[:500],
             "exit_code": result.exit_code,
             "logs": result.logs[:1200],
+            "qa_profiles": result.qa_profiles,
         },
+        "qa_profiles": result.qa_profiles,
         "bugs": bugs,
         "quality_passed": result.status is TestStatus.PASS,
     }

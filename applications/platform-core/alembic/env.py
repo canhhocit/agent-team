@@ -17,6 +17,9 @@ target_metadata = Base.metadata
 
 
 def get_url() -> str:
+    configured_url = config.get_main_option("sqlalchemy.url")
+    if configured_url:
+        return configured_url
     return get_settings().database_url
 
 
@@ -39,7 +42,11 @@ def do_run_migrations(connection) -> None:
 
 async def run_async_migrations() -> None:
     configuration = config.get_section(config.config_ini_section, {})
-    configuration["sqlalchemy.url"] = get_url()
+    configured_url = config.get_main_option("sqlalchemy.url")
+    if configured_url:
+        configuration["sqlalchemy.url"] = configured_url
+    else:
+        configuration["sqlalchemy.url"] = get_url()
     connectable = async_engine_from_config(
         configuration,
         prefix="sqlalchemy.",

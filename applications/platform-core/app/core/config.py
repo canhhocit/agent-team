@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     browser_qa_base_url: str = ""
     browser_qa_browser_channel: Literal["chrome", "msedge"] = "chrome"
     browser_qa_timeout_sec: int = Field(default=45, ge=1, le=120)
+    browser_qa_start_cmd: str = ""
+    browser_qa_startup_timeout_sec: int = Field(default=15, ge=1, le=60)
 
     workspace_root: Path = Path("/app/workspace")
 

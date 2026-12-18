@@ -14,9 +14,11 @@ from app.services.local_qa_runner import LocalSubprocessQARunner
 from app.workflow.state import SDLCState
 from app.workflow.teams import (
     analyze_ba_clarifications,
+    generate_api_contract,
     run_ba_team,
     run_dev_team,
     run_test_team,
+    should_generate_api_contract,
 )
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -191,6 +193,12 @@ def build_sdlc_graph(
             await db.commit()
             return res
 
+    async def api_contract_node(state: SDLCState) -> dict:
+        async with db_factory() as db:
+            contract = await generate_api_contract(state, runtime, db)
+            await db.commit()
+        return {"api_contract": contract} if contract else {}
+
     async def plan_completed_node(state: SDLCState) -> dict:
         return {
             "plan_only_completed": True,
@@ -202,7 +210,13 @@ def build_sdlc_graph(
         }
 
     def route_after_ba_finalize(state: SDLCState) -> str:
-        return "plan_completed" if state.get("plan_only", False) else "ba_approval_gate"
+        if state.get("plan_only", False):
+            return "plan_completed"
+        return (
+            "api_contract"
+            if should_generate_api_contract(state)
+            else "ba_approval_gate"
+        )
 
     def route_after_ba_analysis(state: SDLCState) -> str:
         questions = state.get("clarification_questions", [])
@@ -221,6 +235,7 @@ def build_sdlc_graph(
             details={
                 "srs_path": state.get("srs_path", ""),
                 "srs_summary": state.get("srs_summary", "")[:500],
+                "api_contract": state.get("api_contract", {}),
             },
         )
 
@@ -266,6 +281,7 @@ def build_sdlc_graph(
                     runtime,
                     project_id=state["project_id"],
                     autonomy_mode=state.get("autonomy_mode", "A"),
+                    project_code=state["project_code"],
                 )
                 if browser_result is not None:
                     attempt = res.get("test_attempt", {})
@@ -342,6 +358,7 @@ def build_sdlc_graph(
                 "retry_count": state.get("retry_count", 0),
                 "retry_stop_reason": state.get("retry_stop_reason", ""),
                 "browser_qa": state.get("browser_qa", {}),
+                "qa_profiles": state.get("qa_profiles", {}),
             },
         )
 
@@ -411,6 +428,7 @@ def build_sdlc_graph(
     graph.add_node("ba_analysis", ba_analysis_node)
     graph.add_node("ba_clarification", ba_clarification_node)
     graph.add_node("ba_finalize", ba_finalize_node)
+    graph.add_node("api_contract", api_contract_node)
     graph.add_node("plan_completed", plan_completed_node)
     graph.add_node("ba_approval_gate", ba_approval_node)
     graph.add_node("dev_implementation", dev_node)
@@ -430,8 +448,13 @@ def build_sdlc_graph(
     graph.add_conditional_edges(
         "ba_finalize",
         route_after_ba_finalize,
-        {"plan_completed": "plan_completed", "ba_approval_gate": "ba_approval_gate"},
+        {
+            "plan_completed": "plan_completed",
+            "api_contract": "api_contract",
+            "ba_approval_gate": "ba_approval_gate",
+        },
     )
+    graph.add_edge("api_contract", "ba_approval_gate")
     graph.add_edge("plan_completed", END)
     graph.add_conditional_edges(
         "ba_approval_gate",

@@ -1,5 +1,5 @@
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 import os
 from pathlib import Path
@@ -58,6 +58,7 @@ class TestExecutionResult:
     summary: str
     logs: str = ""
     exit_code: int | None = None
+    qa_profiles: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 class TestExecutionBackend(Protocol):

@@ -270,9 +270,27 @@ async def get_task_pr_summary(task_id: uuid.UUID, db: AsyncSession = Depends(get
     srs = (task.srs_document or "").strip()
     if len(srs) > 4000:
         srs = srs[:4000] + "\n\n...(truncated)"
+    api_contract = task.api_contract_json or {}
+    contract_text = (
+        "```json\n"
+        + json.dumps(api_contract, ensure_ascii=False, indent=2)[:5000]
+        + "\n```"
+        if api_contract
+        else "Không tạo API contract cho task này."
+    )
     qa = (task.qa_summary or "Chưa có bằng chứng QA.").strip()[:1800]
     browser = task.browser_qa_json or {}
     browser_summary = browser.get("summary", "Không chạy")
+    qa_profiles = task.qa_profiles_json or {}
+    profile_lines = [
+        f"- **{label}:** {qa_profiles.get(key, {}).get('status', 'NOT_RUN')} "
+        f"{qa_profiles.get(key, {}).get('summary', '')}".rstrip()
+        for key, label in (
+            ("python", "Backend QA"),
+            ("node_ts", "Frontend/Node QA"),
+            ("db_migration", "DB Migration"),
+        )
+    ]
     markdown = "\n".join(
         [
             f"# PR Summary: {task.title}",
@@ -287,6 +305,9 @@ async def get_task_pr_summary(task_id: uuid.UUID, db: AsyncSession = Depends(get
             "## SRS / Features",
             srs or "SRS chưa được lưu.",
             "",
+            "## Shared API Contract",
+            contract_text,
+            "",
             "## Changed files",
             *(files or ["- Không có diff file đã commit."]),
             "",
@@ -294,6 +315,7 @@ async def get_task_pr_summary(task_id: uuid.UUID, db: AsyncSession = Depends(get
             f"- **pytest:** {task.qa_status or 'NOT_RUN'}",
             f"- **Report:** {qa}",
             f"- **Browser QA:** {browser_summary}",
+            *profile_lines,
             "",
             "## Usage",
             f"- **Tokens:** {usage['total_tokens']:,} "
@@ -407,9 +429,11 @@ async def get_task_details(task_id: uuid.UUID, db: AsyncSession = Depends(get_db
         "task": TaskOut.model_validate(task).model_dump(mode="json"),
         "srs_document": task.srs_document,
         "planned_files": task.planned_files_json or [],
+        "api_contract": task.api_contract_json or {},
         "qa_evidence": {
             "status": task.qa_status,
             "summary": task.qa_summary,
+            "profiles": task.qa_profiles_json or {},
             "browser": task.browser_qa_json or {},
         },
         "project_code": project.code if project else None,

@@ -214,7 +214,9 @@ Tab **Settings** cho phép đổi model theo role, chỉnh giới hạn vận h�
 
 Web UI cũng có prompt templates, PR summary có thể copy và badge usage. Telegram hỗ trợ `/catalog`, kiểm tra MCP và `/rollback <task_id>`. `run-local.ps1` tự mở trình duyệt sau khi health check thành công; dùng `-NoBrowser` để tắt.
 
-Browser QA là tùy chọn: chỉ chạy khi có capability Playwright/Chrome DevTools được bật cho QA và task có thay đổi frontend hoặc tiêu chí UI. Cấu hình `BROWSER_QA_BASE_URL` trỏ tới URL loopback đang phục vụ ứng dụng cần kiểm tra và cài sẵn Chrome hoặc Edge theo `BROWSER_QA_BROWSER_CHANNEL`. Thiếu browser/MCP hoặc URL sẽ trả `UNVERIFIED`, không báo pass giả; phiên browser được đóng sau khi thu thập snapshot, console, page error và network failures.
+Browser QA là tùy chọn: chỉ chạy khi có capability Playwright/Chrome DevTools được bật cho QA và task có thay đổi frontend hoặc tiêu chí UI. Có thể cấu hình `BROWSER_QA_BASE_URL` tới URL loopback đang chạy sẵn; nếu để trống, runner thử khởi động FastAPI cơ bản trên cổng loopback tạm hoặc dùng `BROWSER_QA_START_CMD` (không dùng shell, hỗ trợ `{host}`/`{port}`). Server tạm dùng SQLite trong thư mục tạm và được dừng sau QA. Cần cài sẵn Chrome hoặc Edge theo `BROWSER_QA_BROWSER_CHANNEL`; AI-Team không tải browser. Thiếu browser/MCP hoặc server phù hợp trả `UNVERIFIED`, không báo pass giả.
+
+Lite Python QA chạy `ruff`/`py_compile` và pytest; nếu thấy `package.json`, runner chỉ dùng `node_modules/.bin` và các script lint/test đã có, không tự cài package. Các profile Backend, Frontend/Node, DB Migration và Browser QA được hiển thị tách biệt. Migration check chạy trên SQLite tạm. Khi task chạm cả backend và frontend, hai agent nhận cùng API contract JSON được tạo từ SRS và repo context.
 
 Workflow chạy qua worker pool có giới hạn; task của cùng project được tuần tự hóa để tránh xung đột Git, còn các project khác nhau có thể chạy song song. DEV backend/frontend có thể sinh thay đổi đồng thời trên các DB session riêng, sau đó kiểm tra file trùng và áp dụng patch theo thứ tự.
 

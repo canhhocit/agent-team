@@ -3,8 +3,16 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
+import socket
+import subprocess
 import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -13,6 +21,7 @@ import structlog
 from app.core.config import Settings, get_settings
 from app.services.agent_runtime import AgentRuntime
 from app.services.mcp_client import MCPClient, MCPError
+from app.services.execution_broker import PROJECT_CODE_PATTERN
 from app.services.settings_service import SettingsService
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -194,6 +203,181 @@ class BrowserQARunner:
         self.browser_probe = browser_probe
         self.semaphore = semaphore or BROWSER_QA_SEMAPHORE
 
+    def _project_source(self, project_code: str) -> Path | None:
+        if not PROJECT_CODE_PATTERN.fullmatch(project_code) or project_code in {".", ".."}:
+            return None
+        root = self.settings.workspace_root.resolve()
+        source = (root / project_code / "source").resolve()
+        if source == root or not source.is_relative_to(root) or not source.is_dir():
+            return None
+        return source
+
+    @staticmethod
+    def _free_loopback_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            return int(listener.getsockname()[1])
+
+    def _server_command(self, source: Path, host: str, port: int) -> list[str]:
+        configured = self.settings.browser_qa_start_cmd.strip()
+        if configured:
+            command = shlex.split(configured, posix=os.name != "nt")
+            if not command:
+                raise ValueError("BROWSER_QA_START_CMD is empty.")
+            command = [
+                part.replace("{host}", host).replace("{port}", str(port))
+                for part in command
+            ]
+            for flag, value in (("--host", host), ("--port", str(port))):
+                if flag in command:
+                    index = command.index(flag)
+                    if index + 1 >= len(command):
+                        raise ValueError(f"{flag} needs a value in BROWSER_QA_START_CMD.")
+                    command[index + 1] = value
+                elif not any(flag + "=" in part for part in command):
+                    command.extend((flag, value))
+            for index, part in enumerate(command):
+                if part.startswith("--host="):
+                    command[index] = f"--host={host}"
+                elif part.startswith("--port="):
+                    command[index] = f"--port={port}"
+            return command
+
+        candidates = [Path("app/main.py"), Path("main.py")]
+        entry = next((candidate for candidate in candidates if (source / candidate).is_file()), None)
+        if entry is None:
+            raise ValueError(
+                "No basic FastAPI entrypoint found. Configure BROWSER_QA_START_CMD to enable ephemeral Browser QA."
+            )
+        module = "app.main:app" if entry.parts[0] == "app" else "main:app"
+        return [
+            sys.executable,
+            "-B",
+            "-m",
+            "uvicorn",
+            module,
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--no-access-log",
+        ]
+
+    @staticmethod
+    def _health_probe(base_url: str) -> bool:
+        for path in ("/health", "/"):
+            try:
+                with urllib.request.urlopen(f"{base_url}{path}", timeout=0.5) as response:
+                    if 200 <= response.status < 500:
+                        return True
+            except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+                continue
+        return False
+
+    async def _wait_for_health(
+        self,
+        process: subprocess.Popen,
+        base_url: str,
+    ) -> None:
+        deadline = time.monotonic() + self.settings.browser_qa_startup_timeout_sec
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError("Ephemeral app server exited before becoming healthy.")
+            if await asyncio.to_thread(self._health_probe, base_url):
+                return
+            await asyncio.sleep(0.25)
+        raise TimeoutError(
+            f"Ephemeral app server did not become healthy within "
+            f"{self.settings.browser_qa_startup_timeout_sec} seconds."
+        )
+
+    async def _start_ephemeral_server(
+        self,
+        source: Path,
+    ) -> tuple[subprocess.Popen, tempfile.TemporaryDirectory, str]:
+        port = self._free_loopback_port()
+        host = "127.0.0.1"
+        temporary = tempfile.TemporaryDirectory(prefix="aiteam-browser-qa-")
+        temp_root = Path(temporary.name)
+        database_url = (
+            f"sqlite+aiosqlite:///{(temp_root / 'browser-qa.db').resolve().as_posix()}"
+        )
+        environment = {
+            key: os.environ[key]
+            for key in ("PATH", "SYSTEMROOT", "TEMP", "TMP")
+            if key in os.environ
+        }
+        environment.update(
+            {
+                "PYTHONPATH": str(source),
+                "HOST": host,
+                "PORT": str(port),
+                "BROWSER_QA_HOST": host,
+                "BROWSER_QA_PORT": str(port),
+                "DATABASE_URL": database_url,
+                "SQLALCHEMY_DATABASE_URL": database_url,
+                "CI": "true",
+            }
+        )
+        process = None
+        try:
+            process = subprocess.Popen(
+                self._server_command(source, host, port),
+                cwd=source,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **(
+                    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+                    if os.name == "nt"
+                    else {"start_new_session": True}
+                ),
+            )
+            base_url = f"http://{host}:{port}"
+            await self._wait_for_health(process, base_url)
+            return process, temporary, base_url
+        except BaseException:
+            if process is not None:
+                try:
+                    await asyncio.shield(self._stop_ephemeral_server(process))
+                except Exception:
+                    logger.exception("browser_qa_server_start_cleanup_failed")
+            temporary.cleanup()
+            raise
+
+    @staticmethod
+    def _terminate_process_tree_sync(process: subprocess.Popen) -> None:
+        if process.poll() is not None:
+            return
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        else:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    return
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+
+    async def _stop_ephemeral_server(self, process: subprocess.Popen) -> None:
+        await asyncio.to_thread(self._terminate_process_tree_sync, process)
+
     async def run(
         self,
         db: AsyncSession,
@@ -201,6 +385,7 @@ class BrowserQARunner:
         *,
         project_id: str,
         autonomy_mode: str,
+        project_code: str | None = None,
     ) -> dict | None:
         capabilities = await runtime.capabilities.list_effective(
             db,
@@ -226,8 +411,8 @@ class BrowserQARunner:
 
         channel = self.settings.browser_qa_browser_channel
         base_url = self.settings.browser_qa_base_url.strip()
-        if not base_url or not _is_local_url(base_url):
-            return self._unverified("Set BROWSER_QA_BASE_URL to a local http(s) URL.")
+        if base_url and not _is_local_url(base_url):
+            return self._unverified("BROWSER_QA_BASE_URL must be a local http(s) URL.")
         if not self.browser_probe(channel):
             return self._unverified(
                 f"Configured browser channel '{channel}' is not installed."
@@ -247,13 +432,28 @@ class BrowserQARunner:
 
         async with self.semaphore:
             tools: list[dict] = []
-            client = self.client_factory(
-                config,
-                trust_level=capability.trust_level,
-                environment=environment,
-                timeout_seconds=self.settings.browser_qa_timeout_sec,
-            )
+            client = None
+            server_process = None
+            temporary = None
             try:
+                if not base_url:
+                    source = self._project_source(project_code or "")
+                    if source is None:
+                        return self._unverified(
+                            "No safe project source directory is available for ephemeral Browser QA."
+                        )
+                    try:
+                        server_process, temporary, base_url = await self._start_ephemeral_server(source)
+                    except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                        return self._unverified(
+                            f"Ephemeral app server could not start: {str(exc)[:300]}"
+                        )
+                client = self.client_factory(
+                    config,
+                    trust_level=capability.trust_level,
+                    environment=environment,
+                    timeout_seconds=self.settings.browser_qa_timeout_sec,
+                )
                 async with asyncio.timeout(self.settings.browser_qa_timeout_sec):
                     await client.__aenter__()
                     tools = await client.list_tools()
@@ -342,7 +542,7 @@ class BrowserQARunner:
                     }
             except (MCPError, TimeoutError, OSError) as exc:
                 return self._unverified(
-                    f"Browser MCP could not complete QA: {str(exc)[:300]}"
+                    f"Browser QA could not complete: {str(exc)[:300]}"
                 )
             finally:
                 close = _find_tool(tools, "close")
@@ -362,12 +562,28 @@ class BrowserQARunner:
                             logger.warning("browser_qa_tool_cleanup_failed", error=str(exc))
                 finally:
                     try:
-                        async with asyncio.timeout(
-                            BROWSER_QA_CLEANUP_TIMEOUT_SEC
-                        ):
-                            await client.__aexit__(None, None, None)
+                        if client is not None:
+                            async with asyncio.timeout(
+                                BROWSER_QA_CLEANUP_TIMEOUT_SEC
+                            ):
+                                await client.__aexit__(None, None, None)
                     except Exception as exc:
                         logger.warning("browser_qa_client_cleanup_failed", error=str(exc))
+                    finally:
+                        if server_process is not None:
+                            try:
+                                cleanup = asyncio.create_task(
+                                    self._stop_ephemeral_server(server_process)
+                                )
+                                try:
+                                    await asyncio.shield(cleanup)
+                                except asyncio.CancelledError:
+                                    await cleanup
+                                    raise
+                            except Exception as exc:
+                                logger.warning("browser_qa_server_cleanup_failed", error=str(exc))
+                        if temporary is not None:
+                            temporary.cleanup()
 
     @staticmethod
     def _unverified(reason: str) -> dict:

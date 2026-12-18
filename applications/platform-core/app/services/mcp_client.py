@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import signal
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urljoin
@@ -167,21 +169,34 @@ class MCPClient:
                 process.stdin.close()
             except OSError:
                 pass
-        try:
-            await asyncio.wait_for(process.wait(), timeout=0.5)
-        except TimeoutError:
+        if os.name == "nt":
+            await asyncio.to_thread(
+                subprocess.run,
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
             try:
-                process.terminate()
-            except ProcessLookupError:
-                return
-            try:
-                await asyncio.wait_for(process.wait(), timeout=0.5)
+                await asyncio.wait_for(process.wait(), timeout=1)
             except TimeoutError:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    return
+                process.kill()
                 await process.wait()
+            return
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            await process.wait()
+            return
+        try:
+            await asyncio.wait_for(process.wait(), timeout=1)
+        except TimeoutError:
+            pass
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await process.wait()
 
     async def _start_stdio(self) -> None:
         command = self.config.get("command")
@@ -215,6 +230,11 @@ class MCPClient:
             stderr=asyncio.subprocess.DEVNULL,
             env=allowed_env,
             limit=MAX_MCP_MESSAGE_BYTES,
+            **(
+                {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+                if os.name == "nt"
+                else {"start_new_session": True}
+            ),
         )
 
     async def _start_http(self, transport: str) -> None:

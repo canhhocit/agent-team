@@ -74,8 +74,10 @@ async def lifespan(app: FastAPI):
                     "base_commit_sha": "VARCHAR(64)",
                     "srs_document": "TEXT",
                     "planned_files_json": "JSON NOT NULL DEFAULT '[]'",
+                    "api_contract_json": "JSON",
                     "qa_status": "VARCHAR(32)",
                     "qa_summary": "TEXT",
+                    "qa_profiles_json": "JSON",
                     "browser_qa_json": "JSON",
                 }
                 for column, sql_type in task_migrations.items():

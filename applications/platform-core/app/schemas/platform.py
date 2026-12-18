@@ -62,6 +62,8 @@ class TaskOut(BaseModel):
     failure_reason: str | None = None
     plan_only: bool = False
     base_commit_sha: str | None = None
+    api_contract_json: dict | None = None
+    qa_profiles_json: dict | None = None
     autonomy_mode_override: str | None
     assigned_team: str | None
     retry_count: int

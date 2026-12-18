@@ -507,8 +507,20 @@ async function loadTaskDetails(taskId) {
   $("btnRollbackTask").classList.toggle("hidden", rollbackUnavailable || !task.base_commit_sha);
   const plannedFiles = data.planned_files || [];
   const srs = data.srs_document || "";
-  $("taskSrsPanel").classList.toggle("hidden", !srs && !plannedFiles.length);
-  $("taskSrsContent").innerHTML = `${plannedFiles.length ? `<strong>Files dự kiến:</strong><ul>${plannedFiles.map((path) => `<li><code>${escapeHtml(path)}</code></li>`).join("")}</ul>` : ""}${srs ? `<details><summary>Xem SRS</summary><pre>${escapeHtml(srs)}</pre></details>` : ""}`;
+  const apiContract = data.api_contract || {};
+  const qaProfiles = data.qa_evidence?.profiles || {};
+  const browserQa = data.qa_evidence?.browser || {};
+  $("taskSrsPanel").classList.toggle("hidden", !srs && !plannedFiles.length && !apiContract.endpoints?.length);
+  $("taskSrsContent").innerHTML = `${plannedFiles.length ? `<strong>Files dự kiến:</strong><ul>${plannedFiles.map((path) => `<li><code>${escapeHtml(path)}</code></li>`).join("")}</ul>` : ""}${srs ? `<details><summary>Xem SRS</summary><pre>${escapeHtml(srs)}</pre></details>` : ""}${apiContract.endpoints?.length ? `<details><summary>Shared API Contract</summary><pre>${escapeHtml(JSON.stringify(apiContract, null, 2))}</pre></details>` : ""}`;
+  const qaRows = [
+    ["Backend QA", qaProfiles.python],
+    ["Frontend/Node QA", qaProfiles.node_ts],
+    ["DB Migration", qaProfiles.db_migration],
+    ["Browser QA", browserQa],
+  ];
+  $("taskQaProfiles").innerHTML = qaRows
+    .map(([label, evidence]) => `<div class="task-qa-profile"><strong>${escapeHtml(label)}</strong><span class="status-badge st-${escapeHtml(evidence?.status || "NOT_RUN")}">${escapeHtml(evidence?.status || "NOT_RUN")}</span><span>${escapeHtml(evidence?.summary || "Chưa chạy")}</span></div>`)
+    .join("");
 
   renderWorkflowGraph(task.status, wf ? wf.current_node : null);
   renderExecutions(executions);
@@ -625,6 +637,7 @@ function renderApprovalReview(approval, diff) {
   const action = approval.action_type;
   const qaStatus = approval.payload?.test_status || "";
   const browserQA = approval.payload?.browser_qa;
+  const apiContract = approval.payload?.api_contract;
   const browserSummary = browserQA
     ? `\n\nBrowser QA (${browserQA.status || "UNKNOWN"}): ${browserQA.summary || ""}\n` +
       `Console: ${(browserQA.console_errors || []).length}, Page: ${(browserQA.page_errors || []).length}, ` +
@@ -667,6 +680,7 @@ function renderApprovalReview(approval, diff) {
         <div class="approval-review-title">QA <span class="${statusClass}">${escapeHtml(qaStatus || "CHƯA CHẠY")}</span></div>
         <pre class="approval-qa-log">${escapeHtml(qaReport || qaFallback)}</pre>
       </section>
+      ${apiContract?.endpoints?.length ? `<section class="approval-review-panel" aria-label="Shared API contract"><div class="approval-review-title">Shared API Contract</div><pre class="approval-qa-log">${escapeHtml(JSON.stringify(apiContract, null, 2))}</pre></section>` : ""}
     </div>`;
 }
 

@@ -25,6 +25,7 @@ class SDLCState(TypedDict, total=False):
     srs_document: str
     feature_list: list[dict]
     planned_files: list[str]
+    api_contract: dict
 
     # Approval Gate
     approval_action: str
@@ -45,6 +46,7 @@ class SDLCState(TypedDict, total=False):
     bugs: list[str]
     quality_passed: bool
     browser_qa: dict
+    qa_profiles: dict[str, dict[str, str]]
 
     # Loop & Output
     loop_count: int

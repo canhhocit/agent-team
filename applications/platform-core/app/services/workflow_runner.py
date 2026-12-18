@@ -429,9 +429,11 @@ class WorkflowRunner:
                 return
             task.srs_document = result.get("srs_document") or task.srs_document
             task.planned_files_json = result.get("planned_files", task.planned_files_json or [])
+            task.api_contract_json = result.get("api_contract") or task.api_contract_json
             task.base_commit_sha = result.get("base_commit_sha") or task.base_commit_sha
             task.qa_status = result.get("test_status") or task.qa_status
             task.qa_summary = result.get("test_report") or task.qa_summary
+            task.qa_profiles_json = result.get("qa_profiles") or task.qa_profiles_json
             task.browser_qa_json = result.get("browser_qa") or task.browser_qa_json
             task.retry_count = int(
                 result.get("retry_count", result.get("loop_count", task.retry_count))
