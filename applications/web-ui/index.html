@@ -153,17 +153,48 @@
             </form>
 
             <div class="panel-subheader">
-              <span class="mono-label">DANH SÁCH TASK</span>
-              <button class="btn-icon" id="btnRefreshTasks" title="Làm mới">↻</button>
+              <span class="mono-label" id="controlListHeading">DANH SÁCH TASK</span>
+              <div class="task-list-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="btnOpenEpicForm">Chia Epic</button>
+                <button class="btn-icon" id="btnRefreshTasks" title="Làm mới">↻</button>
+              </div>
             </div>
-            <div class="task-filters" id="taskFilters" role="group" aria-label="Lọc task">
-              <button type="button" class="task-filter active" data-task-filter="ALL" aria-pressed="true">Tất cả</button>
-              <button type="button" class="task-filter" data-task-filter="ACTIVE" aria-pressed="false">Đang chạy</button>
-              <button type="button" class="task-filter" data-task-filter="WAITING" aria-pressed="false">Chờ duyệt</button>
-              <button type="button" class="task-filter" data-task-filter="ERROR" aria-pressed="false">Lỗi</button>
-              <button type="button" class="task-filter" data-task-filter="DONE" aria-pressed="false">Hoàn tất</button>
+            <form id="epicForm" class="epic-create-panel hidden">
+              <label class="mono-label" for="epicTitle">TÊN EPIC</label>
+              <input id="epicTitle" class="text-input" required minlength="2" maxlength="255" placeholder="Ví dụ: Hoàn thiện quản lý đơn hàng" />
+              <label class="mono-label" for="epicPrompt">YÊU CẦU LỚN</label>
+              <textarea id="epicPrompt" class="textarea-input" rows="4" required minlength="2" maxlength="20000" placeholder="Mô tả mục tiêu, phạm vi và kết quả mong muốn..."></textarea>
+              <div class="epic-form-row">
+                <label class="mono-label" for="epicAutonomyMode">MODE</label>
+                <select id="epicAutonomyMode" class="select-input">
+                  <option value="A">A · Tự trị theo rủi ro</option>
+                  <option value="B">B · Duyệt SRS</option>
+                  <option value="C">C · Duyệt từng bước</option>
+                </select>
+                <input id="epicMaxTokens" class="text-input" type="number" min="1" max="10000000" placeholder="Token/subtask (tùy chọn)" aria-label="Giới hạn token mỗi subtask" />
+              </div>
+              <div class="epic-form-actions">
+                <button type="button" class="btn btn-ghost btn-sm" id="btnCloseEpicForm">Đóng</button>
+                <button type="submit" class="btn btn-primary btn-sm" id="btnSubmitEpic">Tách kế hoạch</button>
+              </div>
+            </form>
+            <div class="control-subtabs" role="tablist" aria-label="Danh sách task và epic">
+              <button type="button" class="control-subtab active" data-control-list="tasks" role="tab" aria-controls="taskListView" aria-selected="true">Tasks</button>
+              <button type="button" class="control-subtab" data-control-list="epics" role="tab" aria-controls="epicListView" aria-selected="false">Epics</button>
             </div>
-            <div class="task-list scroll-area" id="taskList"></div>
+            <div class="control-list-view" id="taskListView" role="tabpanel">
+              <div class="task-filters" id="taskFilters" role="group" aria-label="Lọc task">
+                <button type="button" class="task-filter active" data-task-filter="ALL" aria-pressed="true">Tất cả</button>
+                <button type="button" class="task-filter" data-task-filter="ACTIVE" aria-pressed="false">Đang chạy</button>
+                <button type="button" class="task-filter" data-task-filter="WAITING" aria-pressed="false">Chờ duyệt</button>
+                <button type="button" class="task-filter" data-task-filter="ERROR" aria-pressed="false">Lỗi</button>
+                <button type="button" class="task-filter" data-task-filter="DONE" aria-pressed="false">Hoàn tất</button>
+              </div>
+              <div class="task-list scroll-area" id="taskList"></div>
+            </div>
+            <div class="control-list-view hidden" id="epicListView" role="tabpanel">
+              <div class="epic-list scroll-area" id="epicList"></div>
+            </div>
           </div>
 
           <!-- Column 2: Live Agent Workflow Graph (Phase 2) -->

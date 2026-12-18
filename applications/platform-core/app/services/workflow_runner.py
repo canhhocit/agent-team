@@ -231,6 +231,17 @@ class WorkflowRunner:
         except Exception as exc:
             logger.warning("redis_publish_failed", error=str(exc))
 
+    async def publish_event(self, payload: dict) -> None:
+        await self._publish(payload)
+
+    async def _notify_epic_task_finished(self, task_id: uuid.UUID) -> None:
+        try:
+            from app.services.epic_service import EpicService
+
+            await EpicService(workflow_runner=self).handle_finished_task(task_id)
+        except Exception:
+            logger.exception("epic_task_finished_hook_failed", task_id=str(task_id))
+
     def schedule_start(
         self,
         task_id: uuid.UUID,
@@ -307,6 +318,7 @@ class WorkflowRunner:
                 "workflow_shutdown_event_publish_failed",
                 task_id=str(job.item_id),
             )
+        await self._notify_epic_task_finished(task.id)
 
     async def _run_start(self, task_id: uuid.UUID, notify_user_id: int | None) -> None:
         if self.graph is None:
@@ -519,6 +531,7 @@ class WorkflowRunner:
                 }
             )
             await self._discard_lite_checkpoint(wf.thread_id)
+        await self._notify_epic_task_finished(task_id)
 
     async def _mark_failed(
         self,
@@ -546,3 +559,4 @@ class WorkflowRunner:
         )
         if wf:
             await self._discard_lite_checkpoint(wf.thread_id)
+        await self._notify_epic_task_finished(task_id)

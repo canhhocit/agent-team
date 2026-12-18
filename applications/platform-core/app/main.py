@@ -3,17 +3,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import structlog
-from fastapi import Depends, FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-from sqlalchemy import inspect, text
-
 from app.api.v1 import (
     agents,
     approvals,
     capabilities,
     env_config,
+    epics,
     events,
     health,
     models,
@@ -28,8 +23,14 @@ from app.core.logging import configure_logging
 from app.core.security import verify_internal_token
 from app.db.base import Base
 from app.db.session import engine
+from app.models.tables import Epic, EpicSubtask
 from app.services.cleanup_service import CleanupService
 from app.services.workflow_runner import WorkflowRunner
+from fastapi import Depends, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import inspect, text
 
 logger = structlog.get_logger(__name__)
 
@@ -55,6 +56,13 @@ async def lifespan(app: FastAPI):
         async with engine.begin() as conn:
             if settings.database_url.startswith("sqlite"):
                 await conn.run_sync(Base.metadata.create_all)
+            else:
+                await conn.run_sync(
+                    lambda sync_conn: Epic.__table__.create(sync_conn, checkfirst=True)
+                )
+                await conn.run_sync(
+                    lambda sync_conn: EpicSubtask.__table__.create(sync_conn, checkfirst=True)
+                )
             has_tasks_table = await conn.run_sync(
                 lambda sync_conn: inspect(sync_conn).has_table("tasks")
             )
@@ -79,6 +87,9 @@ async def lifespan(app: FastAPI):
                     "qa_summary": "TEXT",
                     "qa_profiles_json": "JSON",
                     "browser_qa_json": "JSON",
+                    "epic_id": "UUID REFERENCES epics(id) ON DELETE SET NULL",
+                    "epic_seq_order": "INTEGER",
+                    "max_tokens_override": "INTEGER",
                 }
                 for column, sql_type in task_migrations.items():
                     if column not in task_columns:
@@ -147,6 +158,7 @@ app.include_router(env_config.router, prefix="/api/v1", dependencies=v1_deps)
 app.include_router(capabilities.router, prefix="/api/v1", dependencies=v1_deps)
 app.include_router(capabilities.project_router, prefix="/api/v1", dependencies=v1_deps)
 app.include_router(settings.router, prefix="/api/v1", dependencies=v1_deps)
+app.include_router(epics.router, prefix="/api/v1", dependencies=v1_deps)
 
 _web_ui_dir = _resolve_web_ui_dir()
 if _web_ui_dir is not None:

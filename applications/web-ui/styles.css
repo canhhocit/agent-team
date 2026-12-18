@@ -287,6 +287,88 @@ html, body {
 .task-form-body { display: flex; flex-direction: column; gap: 10px; }
 .form-row { display: flex; gap: 8px; align-items: center; }
 .form-row .select-input { flex: 1; }
+.task-list-actions, .epic-form-row, .epic-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.epic-create-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  margin-bottom: 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.88);
+}
+.epic-form-row .select-input, .epic-form-row .text-input { flex: 1; min-width: 0; }
+.epic-form-actions { justify-content: flex-end; }
+.control-subtabs {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.control-subtab {
+  min-height: 30px;
+  padding: 5px 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: 8px;
+  color: var(--text-secondary);
+  background: rgba(2, 6, 23, 0.72);
+  font: 600 11px var(--font-sans);
+  cursor: pointer;
+}
+.control-subtab.active {
+  color: var(--cyan);
+  border-color: rgba(56, 189, 248, 0.4);
+  background: rgba(56, 189, 248, 0.12);
+}
+.control-list-view {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  gap: 8px;
+}
+.epic-list { display: flex; flex-direction: column; gap: 10px; }
+.epic-card, .epic-subtask {
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.84);
+}
+.epic-card { padding: 11px; }
+.epic-card-heading, .epic-subtask-heading, .epic-card-actions, .epic-subtask-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.epic-card-heading strong, .epic-subtask-heading strong { min-width: 0; overflow-wrap: anywhere; }
+.epic-card-prompt, .epic-risk-reasons {
+  margin-top: 6px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.epic-card-actions { justify-content: flex-start; flex-wrap: wrap; margin-top: 9px; }
+.epic-subtask-list { display: flex; flex-direction: column; gap: 6px; margin-top: 9px; }
+.epic-subtask { padding: 8px; }
+.epic-subtask-heading { justify-content: flex-start; }
+.epic-subtask-heading strong { flex: 1; font-size: 12px; }
+.epic-subtask-meta { margin-top: 4px; color: var(--text-muted); font: 11px var(--font-mono); }
+.epic-subtask-actions { justify-content: flex-start; flex-wrap: wrap; margin-top: 7px; }
+.epic-risk {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border: 1px solid currentColor;
+  border-radius: 99px;
+  font: 700 11px var(--font-mono);
+}
+.epic-risk-low { color: var(--emerald); }
+.epic-risk-medium { color: var(--amber); }
+.epic-risk-high { color: var(--rose); }
 
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
@@ -399,6 +481,8 @@ html, body {
 .st-NOT_RUN, .st-QUEUED { color: var(--text-muted); }
 .st-UNVERIFIED { color: var(--amber); }
 .st-ERROR, .st-FAIL { color: var(--rose); }
+.st-DRAFT, .st-PENDING, .st-SKIPPED { color: var(--text-muted); }
+.st-WAITING_PLAN_APPROVAL { color: var(--amber); }
 
 /* Phase 2: Workflow Graph */
 .workflow-graph {
@@ -716,6 +800,8 @@ html, body {
   .settings-panel { height: 75vh; min-height: 420px; }
   .task-filters { gap: 4px; }
   .task-filter { padding-inline: 7px; }
+  .epic-form-row { flex-wrap: wrap; }
+  .epic-form-row .select-input, .epic-form-row .text-input { flex-basis: 100%; }
 }
 
 .capabilities-layout { gap: 12px; }

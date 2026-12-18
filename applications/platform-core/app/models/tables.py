@@ -16,6 +16,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -54,6 +55,28 @@ class Project(Base):
     created_by: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class Epic(Base):
+    __tablename__ = "epics"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    raw_prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32), default="DRAFT", server_default=text("'DRAFT'"), nullable=False, index=True
+    )
+    autonomy_mode: Mapped[str] = mapped_column(String(8), default="A", nullable=False)
+    max_tokens_per_subtask: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
 
 
@@ -99,6 +122,11 @@ class Task(Base):
     project_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    epic_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("epics.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    epic_seq_order: Mapped[int | None] = mapped_column(Integer)
+    max_tokens_override: Mapped[int | None] = mapped_column(Integer)
     parent_task_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True
     )
@@ -121,6 +149,39 @@ class Task(Base):
     max_retries: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class EpicSubtask(Base):
+    __tablename__ = "epic_subtasks"
+    __table_args__ = (
+        UniqueConstraint("epic_id", "seq_order", name="uq_epic_subtask_order"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    epic_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("epics.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    seq_order: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    depends_on_json: Mapped[list[int]] = mapped_column(JSONVariant, default=list, nullable=False)
+    risk_level: Mapped[str] = mapped_column(String(16), nullable=False)
+    risk_reasons_json: Mapped[list[str]] = mapped_column(JSONVariant, default=list, nullable=False)
+    requires_approval: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("FALSE"), nullable=False
+    )
+    task_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    status: Mapped[str] = mapped_column(
+        String(32), default="PENDING", server_default=text("'PENDING'"), nullable=False, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
 
 

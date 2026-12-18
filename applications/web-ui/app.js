@@ -4,6 +4,8 @@ const state = {
   token: localStorage.getItem(STORAGE_KEY) || "",
   projects: [],
   activeProjectCode: localStorage.getItem("aiteam_active_project") || "",
+  epics: [],
+  controlListView: "tasks",
   tasks: [],
   taskStatusFilter: "ALL",
   taskFormTouched: false,
@@ -132,9 +134,20 @@ function connectSSE() {
         }
         return;
       }
+      if (data.type?.startsWith("EPIC_")) {
+        if (data.type === "EPIC_PLAN_READY") toast("Epic đã được tách, đang chờ duyệt kế hoạch.");
+        if (data.type === "EPIC_SUBTASK_APPROVAL") toast("Epic có subtask cần duyệt theo rủi ro.");
+        if (data.type === "EPIC_PAUSED") toast("Epic đã tạm dừng do subtask gặp lỗi.", true);
+        if (data.type === "EPIC_COMPLETED") toast("Epic đã hoàn tất.");
+        if (data.type === "EPIC_CANCELLED") toast("Epic đã được hủy.");
+        $("taskEventAnnouncement").textContent = `Epic ${data.title || ""}: ${data.type}.`;
+        await Promise.all([loadEpics(), loadTasks()]);
+        if (state.selectedTaskId) await loadTaskDetails(state.selectedTaskId);
+        return;
+      }
       if (data.type === "TASK_STATUS") {
         $("taskEventAnnouncement").textContent = `Task status: ${data.status || "updated"}.`;
-        await Promise.all([loadTasks(), loadMetrics()]);
+        await Promise.all([loadTasks(), loadEpics(), loadMetrics()]);
         if (state.selectedTaskId === data.task_id) {
           await loadTaskDetails(state.selectedTaskId);
         }
@@ -463,6 +476,29 @@ async function loadTasks() {
   }
 }
 
+async function loadEpics() {
+  const projectId = activeProjectId();
+  if (!projectId) {
+    state.epics = [];
+    renderEpics();
+    return;
+  }
+  state.epics = await api(`/epics?project_id=${encodeURIComponent(projectId)}`);
+  renderEpics();
+}
+
+function setControlListView(view) {
+  state.controlListView = view;
+  $("taskListView").classList.toggle("hidden", view !== "tasks");
+  $("epicListView").classList.toggle("hidden", view !== "epics");
+  $("controlListHeading").textContent = view === "epics" ? "EPICS" : "DANH SÁCH TASK";
+  document.querySelectorAll("[data-control-list]").forEach((button) => {
+    const selected = button.dataset.controlList === view;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-selected", String(selected));
+  });
+}
+
 function taskMatchesFilter(task, filter) {
   const status = String(task.status || "").toUpperCase();
   if (filter === "ACTIVE") return ["RUNNING", "QUEUED", "PAUSED"].includes(status);
@@ -499,6 +535,114 @@ function renderTaskList() {
 
   list.querySelectorAll(".task-card").forEach((card) => {
     card.addEventListener("click", () => selectTask(card.dataset.id));
+  });
+}
+
+function renderEpics() {
+  const list = $("epicList");
+  if (!list) return;
+  if (!state.epics.length) {
+    list.innerHTML = `<div class="empty-state">Chưa có Epic cho dự án này. Chọn “Chia Epic” để tạo kế hoạch.</div>`;
+    return;
+  }
+  list.innerHTML = state.epics.map((epic) => {
+    const epicId = escapeHtml(epic.id);
+    const epicStatus = escapeHtml(epic.status);
+    const terminal = ["COMPLETED", "FAILED", "CANCELLED"].includes(epic.status);
+    const hasFailed = epic.subtasks.some((item) => item.status === "FAILED");
+    const subtaskMarkup = epic.subtasks.map((subtask) => {
+      const dependencies = (subtask.depends_on || []).length
+        ? `Depends on ${subtask.depends_on.map((order) => `#${escapeHtml(order)}`).join(", ")}`
+        : "No dependencies";
+      const reasons = (subtask.risk_reasons || []).length
+        ? `<div class="epic-risk-reasons">${subtask.risk_reasons.map((reason) => escapeHtml(reason)).join(" · ")}</div>`
+        : "";
+      const taskLink = subtask.task_id
+        ? `<button type="button" class="btn btn-ghost btn-sm" data-epic-action="open-task" data-task-id="${escapeHtml(subtask.task_id)}">Mở task ${escapeHtml(subtask.task_id.slice(0, 8))}</button>`
+        : "";
+      const approve = subtask.status === "WAITING_APPROVAL"
+        ? `<button type="button" class="btn btn-primary btn-sm" data-epic-action="approve-subtask" data-epic-id="${epicId}" data-subtask-id="${escapeHtml(subtask.id)}">Duyệt subtask</button>`
+        : "";
+      const retrySkip = subtask.status === "FAILED"
+        ? `<button type="button" class="btn btn-ghost btn-sm" data-epic-action="retry" data-epic-id="${epicId}" data-subtask-id="${escapeHtml(subtask.id)}">Retry</button><button type="button" class="btn btn-ghost btn-sm" data-epic-action="skip" data-epic-id="${epicId}" data-subtask-id="${escapeHtml(subtask.id)}">Skip</button>`
+        : "";
+      return `
+        <li class="epic-subtask">
+          <div class="epic-subtask-heading">
+            <span class="mono-label">#${escapeHtml(subtask.seq_order)}</span>
+            <strong>${escapeHtml(subtask.title)}</strong>
+            <span class="epic-risk epic-risk-${escapeHtml(subtask.risk_level)}">${escapeHtml(subtask.risk_level.toUpperCase())}</span>
+          </div>
+          <div class="epic-subtask-meta">${escapeHtml(subtask.status)} · ${dependencies}</div>
+          ${reasons}
+          <div class="epic-subtask-actions">${approve}${retrySkip}${taskLink}</div>
+        </li>`;
+    }).join("");
+    const planAction = epic.status === "WAITING_PLAN_APPROVAL"
+      ? `<button type="button" class="btn btn-primary btn-sm" data-epic-action="approve-plan" data-epic-id="${epicId}">Duyệt kế hoạch</button>`
+      : epic.status === "DRAFT"
+        ? `<button type="button" class="btn btn-primary btn-sm" data-epic-action="split" data-epic-id="${epicId}">Tách kế hoạch</button>`
+        : "";
+    const flowAction = epic.status === "RUNNING"
+      ? `<button type="button" class="btn btn-ghost btn-sm" data-epic-action="pause" data-epic-id="${epicId}">Tạm dừng</button>`
+      : epic.status === "PAUSED" && !hasFailed
+        ? `<button type="button" class="btn btn-ghost btn-sm" data-epic-action="resume" data-epic-id="${epicId}">Tiếp tục</button>`
+        : "";
+    const cancelAction = !terminal
+      ? `<button type="button" class="btn btn-danger btn-sm" data-epic-action="cancel" data-epic-id="${epicId}">Hủy Epic</button>`
+      : "";
+    const prompt = String(epic.raw_prompt || "").slice(0, 220);
+    return `
+      <article class="epic-card">
+        <div class="epic-card-heading">
+          <strong>${escapeHtml(epic.title)}</strong>
+          <span class="status-badge st-${epicStatus}">${epicStatus}</span>
+        </div>
+        <p class="epic-card-prompt">${escapeHtml(prompt)}${String(epic.raw_prompt || "").length > 220 ? "…" : ""}</p>
+        <div class="epic-card-actions">${planAction}${flowAction}${cancelAction}</div>
+        <ol class="epic-subtask-list">${subtaskMarkup}</ol>
+      </article>`;
+  }).join("");
+
+  list.querySelectorAll("[data-epic-action]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const action = button.dataset.epicAction;
+      const epicId = button.dataset.epicId;
+      const subtaskId = button.dataset.subtaskId;
+      if (action === "open-task") {
+        setControlListView("tasks");
+        await selectTask(button.dataset.taskId);
+        return;
+      }
+      if (
+        action === "pause" &&
+        !window.confirm("Tạm dừng subtask mới? Subtask đang chạy vẫn hoàn tất.")
+      ) return;
+      if (
+        action === "cancel" &&
+        !window.confirm("Hủy Epic và không chạy subtask còn chờ? Subtask đang chạy vẫn hoàn tất.")
+      ) return;
+      if (action === "skip" && !window.confirm("Bỏ qua subtask này và các subtask phụ thuộc?")) return;
+      let path = `/epics/${encodeURIComponent(epicId)}`;
+      if (action === "approve-plan") path += "/approve-plan";
+      else if (action === "split") path += "/split";
+      else if (action === "pause") path += "/pause";
+      else if (action === "resume") path += "/resume";
+      else if (action === "cancel") path += "/cancel";
+      else if (action === "approve-subtask") path += `/subtasks/${encodeURIComponent(subtaskId)}/approve`;
+      else if (action === "retry") path += `/subtasks/${encodeURIComponent(subtaskId)}/retry`;
+      else if (action === "skip") path += `/subtasks/${encodeURIComponent(subtaskId)}/skip`;
+      button.disabled = true;
+      try {
+        await api(path, { method: "POST" });
+        await Promise.all([loadEpics(), loadTasks()]);
+        toast("Đã cập nhật Epic.");
+      } catch (error) {
+        toast(error.message, true);
+      } finally {
+        button.disabled = false;
+      }
+    });
   });
 }
 
@@ -1109,7 +1253,7 @@ async function saveEnvConfig() {
 /* ---------------- Bootstrap & Events ---------------- */
 async function refreshAll() {
   await loadProjects();
-  await Promise.all([loadTasks(), loadApprovals(), loadMetrics(), loadWorkspaceFiles(), loadAgentsAndModels(), loadLogs(), loadEnvConfig(), loadCapabilities(), loadPromptTemplates(), loadRuntimeSettings().catch((error) => { $("runtimeSettingsStatus").textContent = error.message; })]);
+  await Promise.all([loadTasks(), loadEpics(), loadApprovals(), loadMetrics(), loadWorkspaceFiles(), loadAgentsAndModels(), loadLogs(), loadEnvConfig(), loadCapabilities(), loadPromptTemplates(), loadRuntimeSettings().catch((error) => { $("runtimeSettingsStatus").textContent = error.message; })]);
 }
 
 function bindEvents() {
@@ -1152,12 +1296,55 @@ function bindEvents() {
     });
   });
 
+  document.querySelectorAll("[data-control-list]").forEach((button) => {
+    button.addEventListener("click", () => setControlListView(button.dataset.controlList));
+  });
+  $("btnOpenEpicForm").addEventListener("click", () => {
+    $("epicForm").classList.remove("hidden");
+    $("epicAutonomyMode").value =
+      state.projects.find((project) => project.code === state.activeProjectCode)?.autonomy_mode || "A";
+    setControlListView("epics");
+    $("epicTitle").focus();
+  });
+  $("btnCloseEpicForm").addEventListener("click", () => {
+    $("epicForm").classList.add("hidden");
+  });
+  $("epicForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!activeProjectId()) return toast("Hãy tạo hoặc chọn dự án trước.", true);
+    const rawTokenLimit = $("epicMaxTokens").value.trim();
+    const button = $("btnSubmitEpic");
+    button.disabled = true;
+    try {
+      await api("/epics", {
+        method: "POST",
+        body: JSON.stringify({
+          project_id: activeProjectId(),
+          title: $("epicTitle").value.trim(),
+          raw_prompt: $("epicPrompt").value.trim(),
+          autonomy_mode: $("epicAutonomyMode").value,
+          max_tokens_per_subtask: rawTokenLimit ? Number(rawTokenLimit) : null,
+          auto_split: true,
+        }),
+      });
+      $("epicForm").reset();
+      $("epicForm").classList.add("hidden");
+      setControlListView("epics");
+      await loadEpics();
+      toast("Đã tách Epic. Duyệt kế hoạch để bắt đầu.");
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
   $("projectSelect").addEventListener("change", async (e) => {
     state.activeProjectCode = e.target.value;
     state.selectedTaskId = null;
     localStorage.setItem("aiteam_active_project", state.activeProjectCode);
     syncModeUI();
-    await Promise.all([loadTasks(), loadWorkspaceFiles(), loadLogs(), loadCapabilities()]);
+    await Promise.all([loadTasks(), loadEpics(), loadWorkspaceFiles(), loadLogs(), loadCapabilities()]);
   });
 
   document.querySelectorAll("#modeSwitcher .seg-btn").forEach((btn) => {
@@ -1259,7 +1446,7 @@ function bindEvents() {
     }
   });
 
-  $("btnRefreshTasks").addEventListener("click", loadTasks);
+  $("btnRefreshTasks").addEventListener("click", () => Promise.all([loadTasks(), loadEpics()]));
   $("btnRefreshCapabilities").addEventListener("click", () => loadCapabilities().catch((err) => toast(err.message, true)));
   $("btnRefreshApprovals").addEventListener("click", loadApprovals);
   $("btnRefreshFiles").addEventListener("click", loadWorkspaceFiles);

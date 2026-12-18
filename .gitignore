@@ -13,6 +13,7 @@ logs/*
 backups/*
 !backups/.gitkeep
 data/
+evals/results.db*
 
 # Python
 __pycache__/

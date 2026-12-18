@@ -1,12 +1,17 @@
 import io
 import zipfile
 from types import SimpleNamespace
+
 import httpx
 import pytest
-
 from bot.handlers.approvals import ApprovalCallback, build_approval_keyboard
 from bot.middlewares.allowlist import AllowlistMiddleware
-from bot.services.file_guard import FileValidationError, validate_upload_metadata, validate_zip_bytes
+from bot.services.event_listener import _dispatch_event
+from bot.services.file_guard import (
+    FileValidationError,
+    validate_upload_metadata,
+    validate_zip_bytes,
+)
 from bot.services.platform_client import PlatformClient
 
 
@@ -77,3 +82,33 @@ async def test_platform_client_sends_internal_token():
     res = await client.health()
     assert res["status"] == "ok"
     assert captured_headers.get("x-internal-token") == "secret-token-xyz"
+
+
+async def test_epic_risk_event_sends_safe_telegram_notification():
+    class FakeBot:
+        def __init__(self):
+            self.messages = []
+
+        async def send_message(self, **kwargs):
+            self.messages.append(kwargs)
+
+    bot = FakeBot()
+    await _dispatch_event(
+        bot,
+        {
+            "type": "EPIC_SUBTASK_APPROVAL",
+            "user_id": 42,
+            "project_code": "orders",
+            "epic_id": "epic-id",
+            "epic_title": "<script>unsafe</script>",
+            "seq_order": 2,
+            "title": "Rotate token",
+            "risk_level": "high",
+            "risk_reasons": ["Touches a secret."],
+        },
+    )
+
+    assert len(bot.messages) == 1
+    assert "HIGH" in bot.messages[0]["text"]
+    assert "<script>" not in bot.messages[0]["text"]
+    assert bot.messages[0]["parse_mode"] == "HTML"

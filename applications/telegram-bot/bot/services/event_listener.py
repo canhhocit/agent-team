@@ -7,7 +7,6 @@ import redis.asyncio as aioredis
 import structlog
 from aiogram import Bot
 from aiogram.types import FSInputFile
-
 from bot.config import Settings
 from bot.handlers.approvals import build_approval_keyboard
 
@@ -116,5 +115,64 @@ async def _dispatch_event(bot: Bot, data: dict) -> None:
         await bot.send_message(
             chat_id=user_id,
             text=f"<b>Task gặp lỗi:</b>\n<code>{data.get('error', 'Unknown error')}</code>",
+            parse_mode="HTML",
+        )
+
+    elif ev_type == "EPIC_PLAN_READY":
+        await bot.send_message(
+            chat_id=user_id,
+            text=(
+                "<b>Epic đã được tách thành kế hoạch</b>\n"
+                f"Project: <code>{escape(str(data.get('project_code', '')))}</code>\n"
+                f"Epic: <code>{escape(str(data.get('title', ''))[:180])}</code>\n"
+                f"Subtask: <code>{escape(str(data.get('subtask_count', 0)))}</code>\n"
+                f"Epic ID: <code>{escape(str(data.get('epic_id', '')))}</code>\n"
+                "Mở Command Center để duyệt kế hoạch."
+            ),
+            parse_mode="HTML",
+        )
+
+    elif ev_type == "EPIC_SUBTASK_APPROVAL":
+        reasons = data.get("risk_reasons") or []
+        reasons_text = "; ".join(str(reason) for reason in reasons[:3])[:350]
+        await bot.send_message(
+            chat_id=user_id,
+            text=(
+                "<b>Epic cần duyệt subtask theo mức rủi ro</b>\n"
+                f"Project: <code>{escape(str(data.get('project_code', '')))}</code>\n"
+                f"Epic: <code>{escape(str(data.get('epic_title', ''))[:120])}</code>\n"
+                f"Subtask {escape(str(data.get('seq_order', '')))}: "
+                f"<code>{escape(str(data.get('title', ''))[:180])}</code>\n"
+                f"Risk: <b>{escape(str(data.get('risk_level', 'high')).upper())}</b>\n"
+                f"{escape(reasons_text)}\n"
+                f"Epic ID: <code>{escape(str(data.get('epic_id', '')))}</code>"
+            ),
+            parse_mode="HTML",
+        )
+
+    elif ev_type == "EPIC_PAUSED":
+        await bot.send_message(
+            chat_id=user_id,
+            text=(
+                "<b>Epic tạm dừng sau khi subtask gặp lỗi</b>\n"
+                f"Project: <code>{escape(str(data.get('project_code', '')))}</code>\n"
+                f"Epic: <code>{escape(str(data.get('title', ''))[:150])}</code>\n"
+                f"Subtask: <code>{escape(str(data.get('subtask_title', ''))[:150])}</code>\n"
+                f"Lý do: {escape(str(data.get('reason', 'Unknown error'))[:300])}\n"
+                f"Epic ID: <code>{escape(str(data.get('epic_id', '')))}</code>\n"
+                "Chọn Retry hoặc Skip trong Command Center."
+            ),
+            parse_mode="HTML",
+        )
+
+    elif ev_type in {"EPIC_COMPLETED", "EPIC_CANCELLED"}:
+        message = "Epic hoàn tất" if ev_type == "EPIC_COMPLETED" else "Epic đã hủy"
+        await bot.send_message(
+            chat_id=user_id,
+            text=(
+                f"<b>{message}</b>\n"
+                f"Project: <code>{escape(str(data.get('project_code', '')))}</code>\n"
+                f"Epic: <code>{escape(str(data.get('title', ''))[:180])}</code>"
+            ),
             parse_mode="HTML",
         )

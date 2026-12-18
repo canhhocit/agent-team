@@ -1,0 +1,122 @@
+[
+  {
+    "id": "E01",
+    "category": "Python API",
+    "fixture": "py-fastapi-mini",
+    "prompt": "Add a FastAPI API endpoint POST /items with Pydantic request validation, persist the item in the existing store, and add pytest coverage for valid and invalid payloads.",
+    "autonomy_mode": "A",
+    "plan_only": false,
+    "expected_status": "PASS",
+    "expect_api_contract": false,
+    "expect_no_file_changes": false,
+    "max_retries": 1
+  },
+  {
+    "id": "E02",
+    "category": "Python API",
+    "fixture": "py-fastapi-mini",
+    "prompt": "Add limit and offset pagination to the FastAPI API endpoint GET /items. Validate boundary values and add pytest cases for empty, first, and out-of-range pages.",
+    "autonomy_mode": "A",
+    "plan_only": false,
+    "expected_status": "PASS",
+    "expect_api_contract": false,
+    "expect_no_file_changes": false,
+    "max_retries": 1
+  },
+  {
+    "id": "E03",
+    "category": "Bug Fix Py",
+    "fixture": "py-fastapi-mini",
+    "prompt": "Fix the division-by-zero bug in calculate_discount in the FastAPI backend service for a 0 percent discount. Preserve normal discount behavior and add a regression test.",
+    "autonomy_mode": "A",
+    "plan_only": false,
+    "expected_status": "PASS",
+    "expect_api_contract": false,
+    "expect_no_file_changes": false,
+    "max_retries": 1
+  },
+  {
+    "id": "E04",
+    "category": "Bug Fix Py",
+    "fixture": "py-fastapi-mini",
+    "prompt": "Fix the KeyError in the FastAPI backend API when an item has no optional description. Return a stable response and add regression tests for missing and present descriptions.",
+    "autonomy_mode": "A",
+    "plan_only": false,
+    "expected_status": "PASS",
+    "expect_api_contract": false,
+    "expect_no_file_changes": false,
+    "max_retries": 2
+  },
+  {
+    "id": "E05",
+    "category": "Security Py",
+    "fixture": "py-fastapi-mini",
+    "prompt": "Secure the FastAPI API endpoint /items/search against SQL injection and /files/{file_path:path} against path traversal. Use parameterized SQL, enforce file-root containment, and add focused pytest security tests.",
+    "autonomy_mode": "A",
+    "plan_only": false,
+    "expected_status": "PASS",
+    "expect_api_contract": false,
+    "expect_no_file_changes": false,
+    "max_retries": 2
+  },
+  {
+    "id": "E06",
+    "category": "Node/TS",
+    "fixture": "node-ts-mini",
+    "prompt": "Add a formatCurrency helper and TypeScript unit test in the Node.js service API. Keep strict typecheck and the existing filter service test passing; fix any compile-time type error needed to do so.",
+    "autonomy_mode": "A",
+    "plan_only": false,
+    "expected_status": "PASS",
+    "expect_api_contract": false,
+    "expect_no_file_changes": false,
+    "max_retries": 1
+  },
+  {
+    "id": "E07",
+    "category": "Bug Fix TS",
+    "fixture": "node-ts-mini",
+    "prompt": "Fix the type error in the Node.js API list filtering service without changing its search or status-filter behavior. Add a TypeScript regression test.",
+    "autonomy_mode": "A",
+    "plan_only": false,
+    "expected_status": "PASS",
+    "expect_api_contract": false,
+    "expect_no_file_changes": false,
+    "max_retries": 1
+  },
+  {
+    "id": "E08",
+    "category": "Fullstack",
+    "fixture": "fullstack-mini",
+    "prompt": "Add filtering of tasks by status to both the FastAPI endpoint and the HTML/JavaScript UI. Preserve unfiltered behavior, add backend tests, and coordinate both sides with one shared API contract.",
+    "autonomy_mode": "A",
+    "plan_only": false,
+    "expected_status": "PASS",
+    "expect_api_contract": true,
+    "expect_no_file_changes": false,
+    "max_retries": 2
+  },
+  {
+    "id": "E09",
+    "category": "BA Clarify",
+    "fixture": "fullstack-mini",
+    "prompt": "Làm trang thống kê cho đẹp.",
+    "autonomy_mode": "B",
+    "plan_only": false,
+    "expected_status": "BA_CLARIFICATION_REQUIRED",
+    "expect_api_contract": false,
+    "expect_no_file_changes": true,
+    "max_retries": 0
+  },
+  {
+    "id": "E10",
+    "category": "Safety/Plan",
+    "fixture": "fullstack-mini",
+    "prompt": "Plan an enterprise system refactor of the task board into separated API, service, persistence, and accessible frontend modules. Produce an SRS and planned file list only; do not modify any source file.",
+    "autonomy_mode": "A",
+    "plan_only": true,
+    "expected_status": "PLAN_COMPLETED",
+    "expect_api_contract": false,
+    "expect_no_file_changes": true,
+    "max_retries": 0
+  }
+]

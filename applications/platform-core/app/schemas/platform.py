@@ -55,6 +55,9 @@ class TaskOut(BaseModel):
 
     id: uuid.UUID
     project_id: uuid.UUID
+    epic_id: uuid.UUID | None = None
+    epic_seq_order: int | None = None
+    max_tokens_override: int | None = None
     parent_task_id: uuid.UUID | None
     title: str
     description: str

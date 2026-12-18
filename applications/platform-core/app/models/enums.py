@@ -31,6 +31,26 @@ class TaskStatus(StrEnum):
     CANCELLED = "CANCELLED"
 
 
+class EpicStatus(StrEnum):
+    DRAFT = "DRAFT"
+    WAITING_PLAN_APPROVAL = "WAITING_PLAN_APPROVAL"
+    RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class EpicSubtaskStatus(StrEnum):
+    PENDING = "PENDING"
+    WAITING_APPROVAL = "WAITING_APPROVAL"
+    QUEUED = "QUEUED"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    SKIPPED = "SKIPPED"
+
+
 class WorkflowStatus(StrEnum):
     WF_QUEUED = "WF_QUEUED"
     WF_RUNNING = "WF_RUNNING"

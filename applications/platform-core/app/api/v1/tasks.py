@@ -4,11 +4,6 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.core.config import get_settings
 from app.db.session import get_db
 from app.models.enums import ApprovalStatus, TaskStatus
@@ -23,11 +18,16 @@ from app.models.tables import (
 )
 from app.schemas.platform import TaskCreate, TaskOut
 from app.services.audit import record_audit_log
+from app.services.epic_service import EpicService
 from app.services.git_diff import GitDiffError, task_git_diff
 from app.services.git_manager import GitPolicyError, GitWorkspaceManager
 from app.services.settings_service import is_loopback_host
 from app.services.usage_service import task_usage_summary
 from app.services.workflow_runner import WorkflowRunner
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
@@ -535,5 +535,11 @@ async def resume_task(task_id: uuid.UUID, actor_id: str = "system", db: AsyncSes
 
 
 @router.post("/{task_id}/cancel", response_model=TaskOut)
-async def cancel_task(task_id: uuid.UUID, actor_id: str = "system", db: AsyncSession = Depends(get_db)) -> Task:
-    return await _transition_task(db, task_id, TaskStatus.CANCELLED, "TASK_CANCELLED", actor_id)
+async def cancel_task(
+    task_id: uuid.UUID,
+    actor_id: str = "system",
+    db: AsyncSession = Depends(get_db),
+) -> Task:
+    task = await _transition_task(db, task_id, TaskStatus.CANCELLED, "TASK_CANCELLED", actor_id)
+    await EpicService().on_task_finished(db, task_id)
+    return task

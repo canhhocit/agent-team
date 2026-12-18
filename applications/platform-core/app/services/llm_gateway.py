@@ -3,15 +3,15 @@ import re
 import time
 import uuid
 from decimal import Decimal
+
 import httpx
 import structlog
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.core.config import get_settings
-from app.models.tables import LlmUsageLog, Project, UsageLog
+from app.models.tables import LlmUsageLog, Project, Task, UsageLog
 from app.services.settings_service import SettingsService
 from app.services.usage_service import estimate_tokens, estimated_cost
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger(__name__)
 
@@ -97,9 +97,16 @@ class LLMGatewayClient:
     async def check_token_budget(self, db: AsyncSession, task_id: uuid.UUID | None) -> None:
         if task_id is None:
             return
-        limit = await SettingsService().value(
+        configured_limit = await SettingsService().value(
             db, "MAX_TOKENS_PER_TASK", get_settings().max_tokens_per_task
         )
+        task_limit = await db.scalar(
+            select(Task.max_tokens_override).where(Task.id == task_id)
+        )
+        if task_limit and configured_limit:
+            limit = min(task_limit, configured_limit)
+        else:
+            limit = task_limit or configured_limit
         if limit <= 0:
             return
         used = await db.scalar(

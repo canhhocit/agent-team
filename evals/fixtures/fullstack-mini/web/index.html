@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Task Board</title>
+  </head>
+  <body>
+    <main>
+      <h1>Task Board</h1>
+      <label for="status-filter">Filter by status</label>
+      <select id="status-filter">
+        <option value="">All tasks</option>
+        <option value="open">Open</option>
+        <option value="done">Done</option>
+      </select>
+      <p id="message" role="status"></p>
+      <ul id="tasks" aria-live="polite"></ul>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>
