@@ -350,6 +350,7 @@ html, body {
 .task-card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; }
 .task-card-title { font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .task-card-desc { font-size: 11px; color: var(--text-secondary); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.task-card-usage { margin-top: 7px; color: var(--text-secondary); font-size: 10px; }
 
 .status-badge {
   font-family: var(--font-mono); font-size: 9px; font-weight: 700;
@@ -622,6 +623,12 @@ html, body {
 .capability-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .capability-list { display: flex; flex-direction: column; gap: 10px; }
 .capability-card { display: flex; flex-direction: column; gap: 10px; }
+.catalog-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+.catalog-card { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 14px; border: 1px solid var(--glass-border); border-radius: 12px; background: rgba(15, 23, 42, .42); }
+.catalog-card .btn { margin-top: auto; }
+.task-srs-panel { margin-top: 12px; padding: 12px; border: 1px solid var(--glass-border); border-radius: 10px; }
+.task-srs-panel pre { max-height: 260px; overflow: auto; white-space: pre-wrap; color: var(--text-secondary); font-size: 12px; }
+.task-srs-panel ul { margin: 8px 0; padding-left: 20px; }
 .capability-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
 .capability-heading strong { font-size: 14px; }
 .capability-kind {

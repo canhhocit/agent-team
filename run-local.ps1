@@ -1,3 +1,7 @@
+param(
+    [switch]$NoBrowser
+)
+
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $VenvDir = Join-Path $RepoRoot ".venv-lite"
@@ -90,6 +94,39 @@ if (-not $env:MAX_CONCURRENT_LLM_REQUESTS) {
 }
 
 Write-Host "[AI-Team Lite] Starting Web Command Center at http://127.0.0.1:8000" -ForegroundColor Green
-Start-Process "http://127.0.0.1:8000"
 Set-Location $CoreDir
-& (Join-Path $VenvDir "Scripts\uvicorn.exe") app.main:app --host 127.0.0.1 --port 8000 --workers 1
+$Uvicorn = Join-Path $VenvDir "Scripts\uvicorn.exe"
+$Server = Start-Process -FilePath $Uvicorn `
+    -ArgumentList @("app.main:app", "--host", "127.0.0.1", "--port", "8000", "--workers", "1") `
+    -WorkingDirectory $CoreDir -PassThru -NoNewWindow
+try {
+    $Deadline = (Get-Date).AddSeconds(20)
+    $Healthy = $false
+    while ((Get-Date) -lt $Deadline) {
+        if ($Server.HasExited) {
+            throw "AI-Team server exited before becoming healthy (exit code $($Server.ExitCode))."
+        }
+        try {
+            $Health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/health" -TimeoutSec 2
+            if ($Health.status -eq "ok") {
+                $Healthy = $true
+                break
+            }
+        }
+        catch {
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    if (-not $Healthy) {
+        throw "AI-Team server did not become healthy within 20 seconds."
+    }
+    if (-not $NoBrowser) {
+        Start-Process "http://127.0.0.1:8000"
+    }
+    Wait-Process -Id $Server.Id
+}
+finally {
+    if (-not $Server.HasExited) {
+        Stop-Process -Id $Server.Id
+    }
+}

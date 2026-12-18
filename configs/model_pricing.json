@@ -1,0 +1,18 @@
+{
+  "gpt-4o-mini": {
+    "input_usd_per_million": 0.15,
+    "output_usd_per_million": 0.6
+  },
+  "gemini-2.5-flash": {
+    "input_usd_per_million": 0.3,
+    "output_usd_per_million": 2.5
+  },
+  "openai/gpt-oss-20b": {
+    "input_usd_per_million": 0.1,
+    "output_usd_per_million": 0.5
+  },
+  "openai/gpt-oss-120b": {
+    "input_usd_per_million": 0.15,
+    "output_usd_per_million": 0.6
+  }
+}

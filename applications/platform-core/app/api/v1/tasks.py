@@ -1,6 +1,8 @@
 import asyncio
+import json
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 from app.core.config import get_settings
 from app.db.session import get_db
@@ -11,11 +13,14 @@ from app.models.tables import (
     LlmUsageLog,
     Project,
     Task,
+    UsageLog,
     WorkflowRun,
 )
 from app.schemas.platform import TaskCreate, TaskOut
 from app.services.audit import record_audit_log
 from app.services.git_diff import GitDiffError, task_git_diff
+from app.services.git_manager import GitPolicyError, GitWorkspaceManager
+from app.services.usage_service import task_usage_summary
 from app.services.workflow_runner import WorkflowRunner
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
@@ -28,6 +33,23 @@ router = APIRouter(prefix="/tasks", tags=["tasks"])
 class ClarificationAnswerIn(BaseModel):
     answers: str = Field(min_length=1, max_length=4000)
     actor_id: int = 1
+
+
+class RollbackRequest(BaseModel):
+    confirm: bool
+    actor_id: str = "web-owner"
+
+
+@router.get("/prompt-templates")
+async def get_prompt_templates() -> list[dict]:
+    path = Path(__file__).resolve().parents[5] / "configs" / "prompt_templates.json"
+    try:
+        templates = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=500, detail="Prompt templates are unavailable.") from exc
+    if not isinstance(templates, list):
+        raise HTTPException(status_code=500, detail="Prompt templates are invalid.")
+    return templates
 
 
 @router.post("", response_model=TaskOut, status_code=status.HTTP_202_ACCEPTED)
@@ -46,6 +68,7 @@ async def create_task(payload: TaskCreate, db: AsyncSession = Depends(get_db)) -
         ),
         assigned_team=payload.assigned_team,
         max_retries=payload.max_retries,
+        plan_only=payload.plan_only,
     )
     db.add(task)
     await db.flush()
@@ -71,19 +94,44 @@ async def create_task(payload: TaskCreate, db: AsyncSession = Depends(get_db)) -
     return task
 
 
-@router.get("", response_model=list[TaskOut])
+@router.get("")
 async def list_tasks(
     project_code: str | None = None,
     db: AsyncSession = Depends(get_db),
-) -> list[Task]:
+) -> list[dict]:
     stmt = select(Task).order_by(Task.created_at.desc())
     if project_code:
         project = await db.scalar(select(Project).where(Project.code == project_code))
         if not project:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
         stmt = stmt.where(Task.project_id == project.id)
-    result = await db.scalars(stmt)
-    return list(result.all())
+    tasks = list((await db.scalars(stmt)).all())
+    if not tasks:
+        return []
+    usage_rows = (
+        await db.execute(
+            select(
+                UsageLog.task_id,
+                func.coalesce(func.sum(UsageLog.total_tokens), 0).label("total_tokens"),
+                func.coalesce(func.sum(UsageLog.estimated_cost_usd), 0).label("cost"),
+                func.coalesce(func.sum(UsageLog.duration_ms), 0).label("duration_ms"),
+            )
+            .where(UsageLog.task_id.in_([task.id for task in tasks]))
+            .group_by(UsageLog.task_id)
+        )
+    ).all()
+    usage_by_task = {row.task_id: row for row in usage_rows}
+    result = []
+    for task in tasks:
+        item = TaskOut.model_validate(task).model_dump(mode="json")
+        usage = usage_by_task.get(task.id)
+        item["usage"] = {
+            "total_tokens": int(usage.total_tokens) if usage else 0,
+            "estimated_cost_usd": float(usage.cost) if usage else 0.0,
+            "duration_ms": int(usage.duration_ms) if usage else 0,
+        }
+        result.append(item)
+    return result
 
 
 @router.get("/{task_id}", response_model=TaskOut)
@@ -166,6 +214,130 @@ async def get_task_diff(task_id: uuid.UUID, db: AsyncSession = Depends(get_db)) 
         ) from exc
 
 
+@router.get("/{task_id}/usage")
+async def get_task_usage(task_id: uuid.UUID, db: AsyncSession = Depends(get_db)) -> dict:
+    task = await db.get(Task, task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    return await task_usage_summary(db, task.id)
+
+
+@router.get("/{task_id}/pr-summary")
+async def get_task_pr_summary(task_id: uuid.UUID, db: AsyncSession = Depends(get_db)) -> dict:
+    task = await db.get(Task, task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    project = await db.get(Project, task.project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    source_dir = (
+        get_settings().workspace_root.resolve() / project.code / "source"
+    ).resolve()
+    try:
+        diff = await asyncio.to_thread(task_git_diff, source_dir, task.id)
+    except GitDiffError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    usage = await task_usage_summary(db, task.id)
+    files = []
+    for item in diff.get("files", []):
+        added = sum(
+            1 for line in item["diff"].splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+        removed = sum(
+            1 for line in item["diff"].splitlines()
+            if line.startswith("-") and not line.startswith("---")
+        )
+        files.append(f"- `{item['path']}` (+{added}/-{removed})")
+    srs = (task.srs_document or "").strip()
+    if len(srs) > 4000:
+        srs = srs[:4000] + "\n\n...(truncated)"
+    qa = (task.qa_summary or "Chưa có bằng chứng QA.").strip()[:1800]
+    browser = task.browser_qa_json or {}
+    browser_summary = browser.get("summary", "Không chạy")
+    markdown = "\n".join(
+        [
+            f"# PR Summary: {task.title}",
+            "",
+            f"- **Project:** {project.code}",
+            f"- **Task:** `{task.id}` (`{task.status}`)",
+            f"- **Plan only:** {'yes' if task.plan_only else 'no'}",
+            "",
+            "## Goal",
+            task.description,
+            "",
+            "## SRS / Features",
+            srs or "SRS chưa được lưu.",
+            "",
+            "## Changed files",
+            *(files or ["- Không có diff file đã commit."]),
+            "",
+            "## QA evidence",
+            f"- **pytest:** {task.qa_status or 'NOT_RUN'}",
+            f"- **Report:** {qa}",
+            f"- **Browser QA:** {browser_summary}",
+            "",
+            "## Usage",
+            f"- **Tokens:** {usage['total_tokens']:,} "
+            f"(input {usage['input_tokens']:,} / output {usage['output_tokens']:,})",
+            f"- **Estimated cost:** ${usage['estimated_cost_usd']:.6f}",
+            f"- **LLM time:** {usage['duration_ms'] / 1000:.2f}s",
+        ]
+    )
+    return {"task_id": str(task.id), "markdown": markdown}
+
+
+@router.post("/{task_id}/rollback")
+async def rollback_task(
+    task_id: uuid.UUID,
+    payload: RollbackRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit confirmation is required before rollback.",
+        )
+    task = await db.get(Task, task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    if task.status == TaskStatus.ROLLED_BACK.value:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Task was already rolled back.")
+    project = await db.get(Project, task.project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    source_dir = (
+        get_settings().workspace_root.resolve() / project.code / "source"
+    ).resolve()
+    workspace_root = get_settings().workspace_root.resolve()
+    if source_dir == workspace_root or not source_dir.is_relative_to(workspace_root):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid workspace path")
+    if not task.base_commit_sha:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Task has no saved base commit.")
+    try:
+        commits = await asyncio.to_thread(
+            GitWorkspaceManager(source_dir).rollback_task,
+            str(task.id),
+            task.base_commit_sha,
+        )
+    except (GitPolicyError, RuntimeError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    task.status = TaskStatus.ROLLED_BACK.value
+    task.failure_reason = "Task changes reverted locally; no remote Git operation was performed."
+    await record_audit_log(
+        db,
+        actor_type="USER",
+        actor_id=payload.actor_id,
+        project_id=project.id,
+        action="TASK_ROLLED_BACK",
+        target_resource=f"task:{task.id}",
+        details={"commits": commits, "base_commit_sha": task.base_commit_sha},
+    )
+    await db.commit()
+    return {"task_id": str(task.id), "status": task.status, "reverted_commits": commits}
+
+
 @router.get("/{task_id}/details")
 async def get_task_details(task_id: uuid.UUID, db: AsyncSession = Depends(get_db)) -> dict:
     task = await db.scalar(select(Task).where(Task.id == task_id))
@@ -195,9 +367,17 @@ async def get_task_details(task_id: uuid.UUID, db: AsyncSession = Depends(get_db
             ).where(LlmUsageLog.task_id == task.id)
         )
     ).one()
+    detailed_usage = await task_usage_summary(db, task.id)
 
     return {
         "task": TaskOut.model_validate(task).model_dump(mode="json"),
+        "srs_document": task.srs_document,
+        "planned_files": task.planned_files_json or [],
+        "qa_evidence": {
+            "status": task.qa_status,
+            "summary": task.qa_summary,
+            "browser": task.browser_qa_json or {},
+        },
         "project_code": project.code if project else None,
         "workflow_run": (
             {
@@ -231,6 +411,7 @@ async def get_task_details(task_id: uuid.UUID, db: AsyncSession = Depends(get_db
             "prompt_tokens": int(usage_row.prompt_tokens or 0),
             "completion_tokens": int(usage_row.completion_tokens or 0),
             "total_cost_usd": float(usage_row.total_cost_usd or 0),
+            **detailed_usage,
         },
     }
 

@@ -1,0 +1,77 @@
+{
+  "presets": [
+    {
+      "slug": "fastapi-clean-architecture",
+      "name": "FastAPI Clean Architecture",
+      "kind": "skill",
+      "description": "Patterns gọn cho FastAPI, service boundaries và dependency injection.",
+      "roles": ["ba", "dev"],
+      "trust_level": "read_only",
+      "content": "---\nname: FastAPI Clean Architecture\ndescription: FastAPI service boundaries, dependency injection, and lightweight architecture.\nroles: [ba, dev]\n---\nPrefer small routers, typed request/response models, service-layer business logic, explicit dependency injection, and focused tests. Avoid introducing infrastructure or dependencies without a concrete need."
+    },
+    {
+      "slug": "pytest-evidence-tdd",
+      "name": "Pytest Evidence TDD",
+      "kind": "skill",
+      "description": "Viết regression test dựa trên bằng chứng, giữ test nhẹ và deterministic.",
+      "roles": ["dev", "qa"],
+      "trust_level": "read_only",
+      "content": "---\nname: Pytest Evidence TDD\ndescription: Small deterministic pytest tests that prove behavior and regressions.\nroles: [dev, qa]\n---\nReproduce the behavior first. Add a focused regression test that fails before the fix, mock network and external processes, assert observable outcomes, and run the narrowest relevant pytest command before broader checks."
+    },
+    {
+      "slug": "python-security-review",
+      "name": "Python Security Review",
+      "kind": "skill",
+      "description": "Checklist thực dụng cho validation, secrets, path handling và subprocess.",
+      "roles": ["ba", "dev", "qa"],
+      "trust_level": "read_only",
+      "content": "---\nname: Python Security Review\ndescription: Review Python changes for input validation, secret exposure, path traversal, and subprocess safety.\nroles: [ba, dev, qa]\n---\nValidate untrusted input at boundaries. Keep secrets out of logs and responses. Constrain filesystem paths to configured roots. Avoid shell execution and use allowlisted subprocess arguments with timeouts."
+    },
+    {
+      "slug": "google-docs-sheets",
+      "name": "Google Docs & Sheets",
+      "kind": "mcp",
+      "description": "MCP preset đọc Google Docs/Sheets cho BA; cần OAuth credentials.",
+      "roles": ["ba"],
+      "trust_level": "read_only",
+      "config": {
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-google-drive"],
+        "env_keys": ["GOOGLE_OAUTH_CREDENTIALS"]
+      },
+      "source_url": "https://github.com/modelcontextprotocol/servers"
+    },
+    {
+      "slug": "playwright-browser-qa",
+      "name": "Playwright Browser QA",
+      "kind": "mcp",
+      "description": "On-demand browser QA; dùng Chrome hoặc Edge đã cài sẵn.",
+      "roles": ["qa"],
+      "trust_level": "read_only",
+      "config": {
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@playwright/mcp@latest", "--browser", "chrome"],
+        "env_keys": [],
+        "requires_browser": true
+      },
+      "source_url": "https://github.com/microsoft/playwright-mcp"
+    },
+    {
+      "slug": "context7-docs",
+      "name": "Context7 Documentation",
+      "kind": "mcp",
+      "description": "Tra cứu tài liệu thư viện theo yêu cầu cho DEV.",
+      "roles": ["dev"],
+      "trust_level": "read_only",
+      "config": {
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@upstash/context7-mcp"],
+        "env_keys": []
+      },
+      "source_url": "https://github.com/upstash/context7"
+    }
+  ]
+}

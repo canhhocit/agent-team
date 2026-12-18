@@ -1,0 +1,18 @@
+[
+  {
+    "name": "Thêm API endpoint + test",
+    "prompt": "Thêm endpoint API theo convention hiện có, validate input, xử lý lỗi rõ ràng và viết pytest cho trường hợp thành công cùng các edge case."
+  },
+  {
+    "name": "Sửa bug",
+    "prompt": "Tái hiện bug, xác định nguyên nhân gốc, sửa tối thiểu và thêm regression test để bug không quay lại."
+  },
+  {
+    "name": "Refactor an toàn",
+    "prompt": "Refactor phần được chỉ định mà không đổi behavior công khai. Giữ thay đổi nhỏ, bổ sung test cho behavior được giữ nguyên."
+  },
+  {
+    "name": "Thêm giao diện Web UI",
+    "prompt": "Thêm giao diện HTML/CSS/JavaScript thuần theo style hiện tại, responsive và accessible. Không thêm framework hoặc dependency nặng."
+  }
+]

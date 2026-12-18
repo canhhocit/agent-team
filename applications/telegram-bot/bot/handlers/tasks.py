@@ -10,6 +10,28 @@ from bot.services.session_state import UserContextStore
 router = Router(name="tasks")
 
 
+@router.message(Command("rollback"))
+async def cmd_rollback(message: Message, platform: PlatformClient) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) != 2:
+        await message.answer("Cú pháp: <code>/rollback &lt;task_id&gt;</code>", parse_mode="HTML")
+        return
+    try:
+        result = await platform.request(
+            "POST",
+            f"/api/v1/tasks/{parts[1].strip()}/rollback",
+            json={"confirm": True, "actor_id": str(message.from_user.id)},
+        )
+    except PlatformAPIError as exc:
+        await message.answer(f"Rollback thất bại: {escape(exc.detail)}", parse_mode="HTML")
+        return
+    await message.answer(
+        f"Task <code>{escape(result['task_id'][:8])}</code> → "
+        f"<code>{escape(result['status'])}</code>. Chỉ thao tác local, không push.",
+        parse_mode="HTML",
+    )
+
+
 @router.message(Command("task"))
 async def cmd_task(
     message: Message,
@@ -68,6 +90,23 @@ async def cmd_task(
             task = await fn(task_id, actor_id=user_id)
             await message.answer(
                 f"Task <code>{task['id']}</code> → <code>{task['status']}</code>",
+                parse_mode="HTML",
+            )
+        elif sub == "rollback":
+            if len(parts) < 3:
+                await message.answer(
+                    "Cú pháp: <code>/task rollback &lt;task_id&gt;</code>",
+                    parse_mode="HTML",
+                )
+                return
+            result = await platform.request(
+                "POST",
+                f"/api/v1/tasks/{parts[2].strip()}/rollback",
+                json={"confirm": True, "actor_id": str(user_id)},
+            )
+            await message.answer(
+                f"Task <code>{escape(result['task_id'][:8])}</code> → "
+                f"<code>{escape(result['status'])}</code>. Chỉ thao tác local, không push.",
                 parse_mode="HTML",
             )
 

@@ -14,6 +14,9 @@ const state = {
   approvalDiffs: {},
   capabilities: [],
   capabilityPreview: null,
+  capabilityCatalog: [],
+  runtimeSettings: null,
+  selectedTask: null,
   files: [],
   currentFile: null,
   previewHtml: false,
@@ -165,6 +168,37 @@ async function loadCapabilities() {
     ? `GLOBAL + PROJECT / ${state.activeProjectCode}`
     : "GLOBAL CAPABILITIES";
   renderCapabilities();
+  await loadCapabilityCatalog();
+}
+
+async function loadCapabilityCatalog() {
+  state.capabilityCatalog = await api("/capabilities/catalog");
+  const box = $("capabilityCatalog");
+  box.innerHTML = state.capabilityCatalog.map((item) => `
+    <article class="catalog-card">
+      <div class="exec-head">
+        <strong>${escapeHtml(item.name)}</strong>
+        <span class="capability-kind">${escapeHtml(item.kind.toUpperCase())}</span>
+      </div>
+      <p class="brand-sub">${escapeHtml(item.description)}</p>
+      <div class="mono-label">ROLES · ${(item.roles || []).map((role) => escapeHtml(role.toUpperCase())).join(" / ")}</div>
+      <button type="button" class="btn btn-primary btn-sm" data-catalog-preview="${escapeHtml(item.slug)}" ${item.installed ? "disabled" : ""}>
+        ${item.installed ? "Đã cài" : "Cài nhanh → Preview"}
+      </button>
+    </article>`).join("");
+  box.querySelectorAll("[data-catalog-preview]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      try {
+        const preview = await api(`/capabilities/catalog/${encodeURIComponent(button.dataset.catalogPreview)}/preview`, {
+          method: "POST",
+        });
+        renderCapabilityPreview(preview);
+        $("capabilityPreview").scrollIntoView({ behavior: "smooth", block: "nearest" });
+      } catch (error) {
+        toast(error.message, true);
+      }
+    });
+  });
 }
 
 function renderCapabilityRoles(capability, roles, scope) {
@@ -222,6 +256,7 @@ function renderCapabilities() {
             }
           </div>
           <div class="capability-meta mono-label">${escapeHtml(capability.trust_level)} · ${escapeHtml(capability.slug)}</div>
+          ${capability.kind === "mcp" ? `<button type="button" class="btn btn-ghost btn-sm" data-capability-test="${capability.id}">Test Connection</button>` : ""}
         </article>`
     )
     .join("");
@@ -314,6 +349,20 @@ function renderCapabilities() {
       }
     });
   });
+  list.querySelectorAll("[data-capability-test]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        const result = await api(`/capabilities/${button.dataset.capabilityTest}/test`, { method: "POST" });
+        if (result.ok) toast(`MCP OK · ${result.tools.length} tools · ${result.latency_ms}ms`);
+        else toast(result.reason || `Thiếu cấu hình: ${(result.missing_env_keys || []).join(", ")}`, true);
+      } catch (error) {
+        toast(error.message, true);
+      } finally {
+        button.disabled = false;
+      }
+    });
+  });
 }
 
 function renderCapabilityPreview(preview) {
@@ -402,6 +451,7 @@ async function loadTasks() {
         <span class="status-badge st-${t.status}">${t.status}</span>
       </div>
       <div class="task-card-desc">${escapeHtml(t.description)}</div>
+      <div class="task-card-usage mono-label">${Number(t.usage?.total_tokens || 0).toLocaleString()} tokens · $${Number(t.usage?.estimated_cost_usd || 0).toFixed(4)} · ${(Number(t.usage?.duration_ms || 0) / 1000).toFixed(1)}s</div>
     </div>`
     )
     .join("");
@@ -426,13 +476,20 @@ async function selectTask(taskId) {
 async function loadTaskDetails(taskId) {
   const data = await api(`/tasks/${taskId}/details`);
   const { task, workflow_run: wf, executions, usage } = data;
+  state.selectedTask = task;
   state.selectedExecutions = executions;
   $("selectedTaskTitle").textContent = task.title;
   $("taskControls").classList.remove("hidden");
   $("metaStatus").textContent = task.status;
   $("metaLoops").textContent = wf ? wf.loop_count : 0;
-  $("metaTokens").textContent = (usage.prompt_tokens + usage.completion_tokens).toLocaleString();
-  $("metaCost").textContent = `$${usage.total_cost_usd.toFixed(4)}`;
+  $("metaTokens").textContent = Number(usage.total_tokens ?? (usage.prompt_tokens + usage.completion_tokens)).toLocaleString();
+  $("metaCost").textContent = `$${Number(usage.estimated_cost_usd ?? usage.total_cost_usd).toFixed(4)}`;
+  $("metaDuration").textContent = `${(Number(usage.duration_ms || 0) / 1000).toFixed(1)}s`;
+  $("btnRollbackTask").classList.toggle("hidden", !task.base_commit_sha || task.status === "ROLLED_BACK");
+  const plannedFiles = data.planned_files || [];
+  const srs = data.srs_document || "";
+  $("taskSrsPanel").classList.toggle("hidden", !srs && !plannedFiles.length);
+  $("taskSrsContent").innerHTML = `${plannedFiles.length ? `<strong>Files dự kiến:</strong><ul>${plannedFiles.map((path) => `<li><code>${escapeHtml(path)}</code></li>`).join("")}</ul>` : ""}${srs ? `<details><summary>Xem SRS</summary><pre>${escapeHtml(srs)}</pre></details>` : ""}`;
 
   renderWorkflowGraph(task.status, wf ? wf.current_node : null);
   renderExecutions(executions);
@@ -441,7 +498,7 @@ async function loadTaskDetails(taskId) {
 function renderWorkflowGraph(taskStatus, currentNode) {
   const order = ["ba_analysis", "human_approval", "dev_implementation", "test_verification"];
   const activeIdx = currentNode ? order.indexOf(currentNode) : -1;
-  const isDone = ["COMPLETED", "DONE"].includes(taskStatus);
+  const isDone = ["COMPLETED", "PLAN_COMPLETED", "ROLLED_BACK", "DONE"].includes(taskStatus);
 
   const nodes = document.querySelectorAll("#workflowGraph .wf-node");
   const connectors = document.querySelectorAll("#workflowGraph .wf-connector");
@@ -862,6 +919,88 @@ async function loadEnvConfig() {
     .join("");
 }
 
+async function loadRuntimeSettings() {
+  const data = await api("/settings");
+  state.runtimeSettings = data;
+  const models = Object.entries(data.models || {}).map(([key, value]) => `
+    <label class="env-field">
+      <span class="mono-label">${escapeHtml(key)}</span>
+      <input class="text-input" data-runtime-model="${escapeHtml(key)}" value="${escapeHtml(value)}" maxlength="128" />
+    </label>`).join("");
+  const limits = Object.entries(data.limits || {}).map(([key, value]) => `
+    <label class="env-field">
+      <span class="mono-label">${escapeHtml(key)}</span>
+      <input class="text-input" data-runtime-limit="${escapeHtml(key)}" value="${escapeHtml(value)}" ${key === "BROWSER_QA_CHANNEL" ? 'list="browserChannels"' : 'type="number"'} />
+    </label>`).join("");
+  $("runtimeSettingsGrid").innerHTML = `
+    <div class="settings-card"><h3>Models theo role</h3>${models}</div>
+    <div class="settings-card"><h3>Giới hạn vận hành</h3>${limits}<datalist id="browserChannels"><option value="chrome"><option value="msedge"></datalist></div>`;
+  const mcpGroups = Object.entries(data.mcp_env || {}).map(([slug, env]) => `
+    <div class="settings-card">
+      <h3>${escapeHtml(slug)}</h3>
+      ${Object.entries(env).map(([key, value]) => `
+        <label class="env-field">
+          <span class="mono-label">${escapeHtml(key)} · ${value.is_set ? "ĐÃ CẤU HÌNH" : "CHƯA CẤU HÌNH"}</span>
+          <input type="password" class="text-input" data-mcp-env-slug="${escapeHtml(slug)}" data-mcp-env-key="${escapeHtml(key)}" placeholder="${escapeHtml(value.masked || "Nhập secret; để trống giữ nguyên")}" autocomplete="new-password" />
+        </label>`).join("")}
+    </div>`).join("");
+  $("mcpEnvSettings").innerHTML = mcpGroups || `<div class="empty-state">Chưa có MCP nào cần biến môi trường.</div>`;
+  $("runtimeSettingsStatus").textContent = "";
+}
+
+async function saveRuntimeSettings() {
+  const models = {};
+  const limits = {};
+  const mcp_env = {};
+  document.querySelectorAll("[data-runtime-model]").forEach((input) => {
+    models[input.dataset.runtimeModel] = input.value.trim();
+  });
+  document.querySelectorAll("[data-runtime-limit]").forEach((input) => {
+    limits[input.dataset.runtimeLimit] = input.value;
+  });
+  document.querySelectorAll("[data-mcp-env-key]").forEach((input) => {
+    const slug = input.dataset.mcpEnvSlug;
+    mcp_env[slug] ||= {};
+    mcp_env[slug][input.dataset.mcpEnvKey] = input.value;
+  });
+  const data = await api("/settings", {
+    method: "PUT",
+    body: JSON.stringify({ models, limits, mcp_env }),
+  });
+  state.runtimeSettings = data;
+  $("runtimeSettingsStatus").textContent = "Đã lưu cục bộ; cấu hình mới áp dụng cho task tiếp theo.";
+  toast("Đã lưu runtime settings.");
+  await loadRuntimeSettings();
+}
+
+async function testLlmConnection() {
+  const button = $("btnTestLlm");
+  button.disabled = true;
+  $("runtimeSettingsStatus").textContent = "Đang kiểm tra LLM...";
+  try {
+    const result = await api("/settings/test-llm", { method: "POST" });
+    const message = result.ok ? `LLM OK · ${result.latency_ms}ms` : result.reason;
+    $("runtimeSettingsStatus").textContent = message;
+    toast(message, !result.ok);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function loadPromptTemplates() {
+  const templates = await api("/tasks/prompt-templates");
+  const select = $("promptTemplateSelect");
+  select.innerHTML = `<option value="">Tự viết prompt</option>` + templates.map((item, index) =>
+    `<option value="${index}">${escapeHtml(item.name)}</option>`
+  ).join("");
+  select.onchange = () => {
+    const item = templates[Number(select.value)];
+    if (!item) return;
+    $("taskDesc").value = item.prompt;
+    if (!$("taskTitle").value.trim()) $("taskTitle").value = item.name;
+  };
+}
+
 async function saveEnvConfig() {
   const values = {};
   document.querySelectorAll("[data-env-key]").forEach((inp) => {
@@ -883,7 +1022,7 @@ async function saveEnvConfig() {
 /* ---------------- Bootstrap & Events ---------------- */
 async function refreshAll() {
   await loadProjects();
-  await Promise.all([loadTasks(), loadApprovals(), loadMetrics(), loadWorkspaceFiles(), loadAgentsAndModels(), loadLogs(), loadEnvConfig(), loadCapabilities()]);
+  await Promise.all([loadTasks(), loadApprovals(), loadMetrics(), loadWorkspaceFiles(), loadAgentsAndModels(), loadLogs(), loadEnvConfig(), loadCapabilities(), loadPromptTemplates(), loadRuntimeSettings().catch((error) => { $("runtimeSettingsStatus").textContent = error.message; })]);
 }
 
 function bindEvents() {
@@ -926,11 +1065,13 @@ function bindEvents() {
         title: $("taskTitle").value.trim(),
         description: $("taskDesc").value.trim() || $("taskTitle").value.trim(),
         assigned_team: $("taskTeam").value || null,
+        plan_only: $("planOnlyCheckbox").checked,
         actor_id: "web-owner",
       }),
     });
     $("taskTitle").value = "";
     $("taskDesc").value = "";
+    $("planOnlyCheckbox").checked = false;
     toast("Đã khởi chạy Task!");
     await loadTasks();
     selectTask(created.id);
@@ -950,6 +1091,29 @@ function bindEvents() {
     if (!state.selectedTaskId) return;
     await api(`/tasks/${state.selectedTaskId}/cancel?actor_id=web-owner`, { method: "POST" });
     await loadTaskDetails(state.selectedTaskId);
+  });
+  $("btnRollbackTask").addEventListener("click", async () => {
+    if (!state.selectedTaskId || !window.confirm("Chỉ hoàn tác commit của task trên nhánh local hiện tại. Tiếp tục?")) return;
+    try {
+      await api(`/tasks/${state.selectedTaskId}/rollback`, {
+        method: "POST",
+        body: JSON.stringify({ confirm: true, actor_id: "web-owner" }),
+      });
+      toast("Đã hoàn tác task trên nhánh local.");
+      await Promise.all([loadTasks(), loadTaskDetails(state.selectedTaskId)]);
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
+  $("btnCopyPrSummary").addEventListener("click", async () => {
+    if (!state.selectedTaskId) return;
+    try {
+      const result = await api(`/tasks/${state.selectedTaskId}/pr-summary`);
+      await navigator.clipboard.writeText(result.markdown);
+      toast("Đã copy PR Summary.");
+    } catch (error) {
+      toast(error.message, true);
+    }
   });
 
   $("btnTogglePreview").addEventListener("click", () => {
@@ -976,6 +1140,8 @@ function bindEvents() {
   $("btnRefreshLogs").addEventListener("click", loadLogs);
   $("btnReloadEnv").addEventListener("click", loadEnvConfig);
   $("btnSaveEnv").addEventListener("click", () => saveEnvConfig().catch((err) => toast(err.message, true)));
+  $("btnSaveSettings").addEventListener("click", () => saveRuntimeSettings().catch((err) => toast(err.message, true)));
+  $("btnTestLlm").addEventListener("click", () => testLlmConnection().catch((err) => toast(err.message, true)));
   $("capabilityInstallForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     try {

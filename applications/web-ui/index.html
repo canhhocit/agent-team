@@ -126,7 +126,15 @@
             </div>
             <form id="taskForm" class="task-form">
               <input type="text" id="taskTitle" class="text-input" placeholder="Tiêu đề ngắn (VD: Tạo landing page bán hàng)" required />
+              <label class="mono-label" for="promptTemplateSelect">CHỌN MẪU PROMPT</label>
+              <select id="promptTemplateSelect" class="select-input">
+                <option value="">Tự viết prompt</option>
+              </select>
               <textarea id="taskDesc" class="textarea-input" rows="4" placeholder="Mô tả chi tiết yêu cầu, tính năng, giao diện mong muốn..."></textarea>
+              <label class="capability-toggle">
+                <input type="checkbox" id="planOnlyCheckbox" />
+                <span>Chỉ lập kế hoạch (Plan Only) — tạo SRS, không sửa file</span>
+              </label>
               <div class="form-row">
                 <select id="taskTeam" class="select-input">
                   <option value="">Tự động phân tuyến (BA → DEV → TEST)</option>
@@ -156,6 +164,8 @@
                 <h2 id="selectedTaskTitle">Chọn một Task để theo dõi</h2>
               </div>
               <div class="task-controls hidden" id="taskControls">
+                <button class="btn btn-ghost btn-sm" id="btnCopyPrSummary">Copy PR Summary</button>
+                <button class="btn btn-ghost btn-sm hidden" id="btnRollbackTask">Hoàn tác task</button>
                 <button class="btn btn-ghost btn-sm" id="btnPauseTask">Tạm dừng</button>
                 <button class="btn btn-ghost btn-sm" id="btnResumeTask">Tiếp tục</button>
                 <button class="btn btn-danger btn-sm" id="btnCancelTask">Hủy</button>
@@ -206,7 +216,12 @@
               <div class="meta-chip"><span class="mono-label">LOOPS</span><span id="metaLoops">0</span></div>
               <div class="meta-chip"><span class="mono-label">TOKENS</span><span id="metaTokens">0</span></div>
               <div class="meta-chip"><span class="mono-label">COST</span><span id="metaCost">$0.000</span></div>
+              <div class="meta-chip"><span class="mono-label">TIME</span><span id="metaDuration">0s</span></div>
             </div>
+            <section id="taskSrsPanel" class="task-srs-panel hidden" aria-live="polite">
+              <span class="mono-label">SRS / KẾ HOẠCH</span>
+              <div id="taskSrsContent"></div>
+            </section>
           </div>
 
           <!-- Column 3: Agent Executions & Output -->
@@ -288,6 +303,8 @@
             </div>
           </form>
           <div id="capabilityPreview" class="capability-preview hidden" aria-live="polite"></div>
+          <div class="panel-subheader"><span class="mono-label">STARTER CATALOG</span></div>
+          <div id="capabilityCatalog" class="catalog-grid"></div>
           <div class="panel-subheader">
             <span class="mono-label" id="capabilityScopeLabel">CAPABILITIES</span>
           </div>
@@ -357,6 +374,22 @@
       </section>
       <!-- TAB 6: .ENV SETTINGS -->
       <section class="tab-view" id="tab-settings">
+        <div class="glass-panel full-panel settings-runtime-panel">
+          <div class="panel-header">
+            <div>
+              <span class="mono-label accent-cyan">RUNTIME SETTINGS</span>
+              <h2>Models, Giới Hạn &amp; MCP Env</h2>
+              <div class="brand-sub">Giá trị áp dụng cho task tiếp theo. Secret chỉ lưu cục bộ và luôn được che.</div>
+            </div>
+            <div class="task-controls">
+              <button class="btn btn-ghost btn-sm" id="btnTestLlm">Test LLM</button>
+              <button class="btn btn-primary btn-sm" id="btnSaveSettings">Lưu Settings</button>
+            </div>
+          </div>
+          <div id="runtimeSettingsGrid" class="settings-grid"></div>
+          <div id="mcpEnvSettings" class="settings-grid"></div>
+          <div id="runtimeSettingsStatus" class="brand-sub" role="status" aria-live="polite"></div>
+        </div>
         <div class="glass-panel full-panel">
           <div class="panel-header">
             <div>

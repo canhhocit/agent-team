@@ -15,6 +15,7 @@ from app.services.agent_registry import ensure_default_agents
 from app.services.agent_runtime import AgentRuntime
 from app.services.audit import record_audit_log
 from app.services.event_bus import get_event_bus
+from app.services.settings_service import SettingsService
 from app.workflow.graph import build_sdlc_graph
 from app.workflow.teams import classify_task_complexity
 from langgraph.checkpoint.memory import MemorySaver
@@ -50,6 +51,9 @@ class WorkflowRunner:
         self._project_queues: dict[str, deque[_WorkflowJob]] = {}
         self._ready_project_ids: set[str] = set()
         self._active_jobs: dict[str, _WorkflowJob] = {}
+        self._reserved_projects: set[str] = set()
+        self._active_project_count = 0
+        self._concurrency_condition = asyncio.Condition()
         self._workers: list[asyncio.Task] = []
         self._shutting_down = False
 
@@ -60,6 +64,8 @@ class WorkflowRunner:
         return cls._instance
 
     async def startup(self) -> None:
+        async with AsyncSessionLocal() as db:
+            await SettingsService().apply_stored(db)
         if self.settings.redis_url:
             try:
                 import redis.asyncio as aioredis
@@ -128,8 +134,12 @@ class WorkflowRunner:
         self._shutting_down = False
         self._workers = [
             asyncio.create_task(self._worker(), name=f"workflow-worker-{index + 1}")
-            for index in range(self.settings.max_concurrent_tasks)
+            for index in range(4)
         ]
+
+    async def notify_concurrency_change(self) -> None:
+        async with self._concurrency_condition:
+            self._concurrency_condition.notify_all()
 
     def _schedule(self, job: _WorkflowJob) -> None:
         if self._shutting_down:
@@ -144,6 +154,7 @@ class WorkflowRunner:
         if (
             self._shutting_down
             or project_id in self._active_jobs
+            or project_id in self._reserved_projects
             or project_id in self._ready_project_ids
         ):
             return
@@ -155,11 +166,22 @@ class WorkflowRunner:
         while True:
             project_id = await self._ready_projects.get()
             self._ready_project_ids.discard(project_id)
+            self._reserved_projects.add(project_id)
             jobs = self._project_queues.get(project_id)
             job = jobs.popleft() if jobs else None
+            acquired_slot = False
             try:
                 if job is None:
                     continue
+                async with self._concurrency_condition:
+                    await self._concurrency_condition.wait_for(
+                        lambda: self._shutting_down
+                        or self._active_project_count < self.settings.max_concurrent_tasks
+                    )
+                    if self._shutting_down:
+                        raise asyncio.CancelledError
+                    self._active_project_count += 1
+                    acquired_slot = True
                 self._active_jobs[project_id] = job
                 if job.kind == "start":
                     await self._run_start(job.item_id, job.notify_user_id)
@@ -185,6 +207,11 @@ class WorkflowRunner:
                 )
             finally:
                 self._active_jobs.pop(project_id, None)
+                self._reserved_projects.discard(project_id)
+                if acquired_slot:
+                    async with self._concurrency_condition:
+                        self._active_project_count -= 1
+                        self._concurrency_condition.notify_all()
                 if jobs is not None and not jobs:
                     self._project_queues.pop(project_id, None)
                 elif not self._shutting_down:
@@ -313,6 +340,7 @@ class WorkflowRunner:
                 "task_id": str(task.id),
                 "workflow_run_id": str(wf.id),
                 "autonomy_mode": task.autonomy_mode_override or project.autonomy_mode,
+                "plan_only": task.plan_only,
                 "complexity": classify_task_complexity(goal_text),
                 "goal": goal_text,
                 "loop_count": 0,
@@ -399,6 +427,12 @@ class WorkflowRunner:
             wf = await db.scalar(select(WorkflowRun).where(WorkflowRun.id == wf_id))
             if not task or not wf:
                 return
+            task.srs_document = result.get("srs_document") or task.srs_document
+            task.planned_files_json = result.get("planned_files", task.planned_files_json or [])
+            task.base_commit_sha = result.get("base_commit_sha") or task.base_commit_sha
+            task.qa_status = result.get("test_status") or task.qa_status
+            task.qa_summary = result.get("test_report") or task.qa_summary
+            task.browser_qa_json = result.get("browser_qa") or task.browser_qa_json
             task.retry_count = int(
                 result.get("retry_count", result.get("loop_count", task.retry_count))
             )
@@ -448,7 +482,12 @@ class WorkflowRunner:
                 return
 
             escalated = bool(result.get("escalated", False))
-            task.status = TaskStatus.ESCALATED.value if escalated else TaskStatus.COMPLETED.value
+            plan_completed = bool(result.get("plan_only_completed"))
+            task.status = (
+                TaskStatus.PLAN_COMPLETED.value
+                if plan_completed
+                else TaskStatus.ESCALATED.value if escalated else TaskStatus.COMPLETED.value
+            )
             wf.status = WorkflowStatus.WF_ESCALATED.value if escalated else WorkflowStatus.WF_COMPLETED.value
             await record_audit_log(
                 db,
@@ -457,7 +496,11 @@ class WorkflowRunner:
                 project_id=project_id,
                 action="WORKFLOW_FINISHED",
                 target_resource=f"task:{task_id}",
-                details={"escalated": escalated, "branch": result.get("git_branch", "")},
+                details={
+                    "escalated": escalated,
+                    "plan_only": plan_completed,
+                    "branch": result.get("git_branch", ""),
+                },
             )
             await db.commit()
 
@@ -468,6 +511,8 @@ class WorkflowRunner:
                     "project_code": project_code,
                     "task_id": str(task_id),
                     "git_branch": result.get("git_branch", ""),
+                    "status": task.status,
+                    "plan_only": plan_completed,
                     "final_report": result.get("final_report", "")[:1200],
                 }
             )

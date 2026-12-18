@@ -1,7 +1,10 @@
+import asyncio
 import uuid
+import time
 
 from app.db.session import get_db
 from app.models.tables import Capability, Project, ProjectCapabilityOverride
+from app.core.config import get_settings
 from app.schemas.capability import (
     CapabilityConfirmRequest,
     CapabilityPatchRequest,
@@ -9,6 +12,9 @@ from app.schemas.capability import (
     ProjectCapabilityOverrideRequest,
 )
 from app.services.capability_service import CapabilityInstallError, CapabilityService
+from app.services.settings_service import SettingsService
+from app.services.mcp_client import MCPClient, MCPError
+from app.services.browser_qa_runner import _browser_installed
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 router = APIRouter(prefix="/capabilities", tags=["capabilities"])
 project_router = APIRouter(prefix="/projects", tags=["project-capabilities"])
 capability_service = CapabilityService()
+settings_service = SettingsService()
 
 
 def _serialize(
@@ -77,6 +84,86 @@ async def list_capabilities(
         )
         for capability, enabled, roles in capabilities
     ]
+
+
+@router.get("/catalog")
+async def get_capability_catalog(db: AsyncSession = Depends(get_db)) -> list[dict]:
+    installed = set(
+        (await db.scalars(select(Capability.slug))).all()
+    )
+    try:
+        return capability_service.catalog(installed)
+    except CapabilityInstallError as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+
+
+@router.post("/catalog/{slug}/preview")
+async def preview_catalog_capability(slug: str) -> dict:
+    try:
+        return await capability_service.preview_catalog(slug)
+    except CapabilityInstallError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/{capability_id}/test")
+async def test_capability_connection(
+    capability_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    capability = await db.get(Capability, capability_id)
+    if capability is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Capability not found.")
+    if capability.kind != "mcp":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only MCP capabilities can be tested.")
+    config = capability.config_json or {}
+    env_keys = config.get("env_keys", [])
+    environment = await settings_service.mcp_environment(
+        db,
+        slug=capability.slug,
+        env_keys=env_keys if isinstance(env_keys, list) else [],
+    )
+    missing = [
+        key for key in env_keys
+        if isinstance(key, str) and not environment.get(key)
+    ]
+    if missing:
+        return {"ok": False, "reason": "Missing required environment values.", "missing_env_keys": missing}
+    settings = get_settings()
+    requires_browser = config.get("requires_browser") is True
+    if requires_browser and not _browser_installed(settings.browser_qa_browser_channel):
+        return {
+            "ok": False,
+            "reason": f"Browser {settings.browser_qa_browser_channel} is not installed or was not detected.",
+            "missing_env_keys": [],
+        }
+
+    client = MCPClient(
+        config,
+        trust_level=capability.trust_level,
+        environment=environment,
+        timeout_seconds=10,
+    )
+    started = time.perf_counter()
+    try:
+        await client.__aenter__()
+        tools = await client.list_tools()
+        return {
+            "ok": True,
+            "status": "OK",
+            "tools": [tool["name"] for tool in tools if isinstance(tool.get("name"), str)],
+            "latency_ms": int((time.perf_counter() - started) * 1000),
+        }
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return {
+            "ok": False,
+            "status": "ERROR",
+            "reason": "MCP connection failed or timed out. Check the server configuration and required credentials.",
+            "latency_ms": int((time.perf_counter() - started) * 1000),
+        }
+    finally:
+        await client.close()
 
 
 @router.post("/preview-install")

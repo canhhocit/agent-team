@@ -191,6 +191,19 @@ def build_sdlc_graph(
             await db.commit()
             return res
 
+    async def plan_completed_node(state: SDLCState) -> dict:
+        return {
+            "plan_only_completed": True,
+            "final_report": (
+                f"Task {state['task_id']} PLAN_COMPLETED. "
+                f"SRS prepared; no source files were changed. "
+                f"Planned files: {', '.join(state.get('planned_files', [])) or 'not specified'}."
+            ),
+        }
+
+    def route_after_ba_finalize(state: SDLCState) -> str:
+        return "plan_completed" if state.get("plan_only", False) else "ba_approval_gate"
+
     def route_after_ba_analysis(state: SDLCState) -> str:
         questions = state.get("clarification_questions", [])
         clarification_round = int(state.get("clarification_round", 0))
@@ -398,6 +411,7 @@ def build_sdlc_graph(
     graph.add_node("ba_analysis", ba_analysis_node)
     graph.add_node("ba_clarification", ba_clarification_node)
     graph.add_node("ba_finalize", ba_finalize_node)
+    graph.add_node("plan_completed", plan_completed_node)
     graph.add_node("ba_approval_gate", ba_approval_node)
     graph.add_node("dev_implementation", dev_node)
     graph.add_node("dev_approval_gate", dev_approval_node)
@@ -413,7 +427,12 @@ def build_sdlc_graph(
         {"ba_clarification": "ba_clarification", "ba_finalize": "ba_finalize"},
     )
     graph.add_edge("ba_clarification", "ba_analysis")
-    graph.add_edge("ba_finalize", "ba_approval_gate")
+    graph.add_conditional_edges(
+        "ba_finalize",
+        route_after_ba_finalize,
+        {"plan_completed": "plan_completed", "ba_approval_gate": "ba_approval_gate"},
+    )
+    graph.add_edge("plan_completed", END)
     graph.add_conditional_edges(
         "ba_approval_gate",
         route_after_approval,

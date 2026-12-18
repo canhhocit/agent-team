@@ -208,7 +208,11 @@ Lite mặc định dùng `SANDBOX_MODE=local`: static check và `pytest -q --tb=
 
 ### Skills, BA clarification và Browser QA
 
-Tab **Skills & MCP** hỗ trợ cài capability theo quy trình Preview → Confirm, bật/tắt Global hoặc theo project và giới hạn role BA/DEV/QA. Skill chỉ được nạp khi role và ngữ cảnh phù hợp; MCP stdio chỉ chạy on-demand, truyền đúng `env_keys` đã cấu hình và được đóng sau mỗi lượt gọi. BA nhận nội dung Google Docs/Sheets chỉ khi MCP tương ứng được bật cho role BA; nếu tài liệu không thể đọc, trạng thái đó được nêu rõ. Khi BA phát hiện câu hỏi quan trọng, trả lời trong Web UI hoặc dùng Telegram `/clarify <task_id> <câu trả lời>` để tiếp tục workflow.
+Tab **Skills & MCP** hỗ trợ cài capability theo quy trình Preview → Confirm, bật/tắt Global hoặc theo project và giới hạn role BA/DEV/QA. Starter Catalog cung cấp preset cài nhanh; MCP có thể được kiểm tra kết nối trước khi dùng. Skill chỉ được nạp khi role và ngữ cảnh phù hợp; MCP stdio chỉ chạy on-demand, truyền đúng `env_keys` đã cấu hình và được đóng sau mỗi lượt gọi. BA nhận nội dung Google Docs/Sheets chỉ khi MCP tương ứng được bật cho role BA; nếu tài liệu không thể đọc, trạng thái đó được nêu rõ. Khi BA phát hiện câu hỏi quan trọng, trả lời trong Web UI hoặc dùng Telegram `/clarify <task_id> <câu trả lời>` để tiếp tục workflow.
+
+Tab **Settings** cho phép đổi model theo role, chỉnh giới hạn vận hành và cấu hình env MCP cục bộ; endpoint Settings chỉ nhận kết nối loopback. Secret luôn được che khi hiển thị và giá trị masked/để trống không ghi đè credential hiện tại. Test LLM gửi ping ngắn và không trả nội dung credential. Mỗi task có thể bật **Plan Only** để dừng sau BA với SRS và danh sách file dự kiến; rollback task chỉ tác động commit cục bộ của task khi nhánh sạch. Token/chi phí ước tính xem trong chi tiết task; `MAX_TOKENS_PER_TASK=0` tắt giới hạn, giá trị ví dụ `120000` được đặt trong `.env.example`.
+
+Web UI cũng có prompt templates, PR summary có thể copy và badge usage. Telegram hỗ trợ `/catalog`, kiểm tra MCP và `/rollback <task_id>`. `run-local.ps1` tự mở trình duyệt sau khi health check thành công; dùng `-NoBrowser` để tắt.
 
 Browser QA là tùy chọn: chỉ chạy khi có capability Playwright/Chrome DevTools được bật cho QA và task có thay đổi frontend hoặc tiêu chí UI. Cấu hình `BROWSER_QA_BASE_URL` trỏ tới URL loopback đang phục vụ ứng dụng cần kiểm tra và cài sẵn Chrome hoặc Edge theo `BROWSER_QA_BROWSER_CHANNEL`. Thiếu browser/MCP hoặc URL sẽ trả `UNVERIFIED`, không báo pass giả; phiên browser được đóng sau khi thu thập snapshot, console, page error và network failures.
 
@@ -230,6 +234,7 @@ Các giá trị mẫu nằm trong `.env.example`. Không commit `.env` thật.
 | `TELEGRAM_BOT_TOKEN` | Bật Telegram bot | Không cần cho Lite Web UI |
 | `MAX_CONCURRENT_LLM_REQUESTS` | Giới hạn đồng thời để giảm RAM đỉnh | `1` trong `.env.example` |
 | `MAX_CONCURRENT_TASKS` | Số workflow worker tối đa; cùng project vẫn tuần tự | `2` |
+| `MAX_TOKENS_PER_TASK` | Trần token cho mỗi task; `0` nghĩa là không giới hạn | `120000` trong `.env.example`; có thể đổi tại Settings |
 | `LOCAL_EVENT_QUEUE_MAXSIZE` | Số event tối đa giữ cho mỗi SSE client | `100`; event cũ nhất bị bỏ khi đầy |
 | `CLEANUP_ENABLED` | Bật dọn `logs/` và `artifacts/` | `true` |
 | `CLEANUP_MAX_AGE_DAYS` | Tuổi tối đa của file | `7`; file cũ bị xóa trước |

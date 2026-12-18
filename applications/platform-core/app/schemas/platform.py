@@ -46,6 +46,7 @@ class TaskCreate(BaseModel):
     autonomy_mode_override: AutonomyMode | None = None
     assigned_team: str | None = None
     max_retries: int = Field(default=3, ge=0, le=5)
+    plan_only: bool = False
     actor_id: str = "system"
 
 
@@ -59,6 +60,8 @@ class TaskOut(BaseModel):
     description: str
     status: str
     failure_reason: str | None = None
+    plan_only: bool = False
+    base_commit_sha: str | None = None
     autonomy_mode_override: str | None
     assigned_team: str | None
     retry_count: int

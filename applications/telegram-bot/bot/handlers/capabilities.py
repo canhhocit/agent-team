@@ -31,6 +31,14 @@ class ToggleCallback(CallbackData, prefix="captoggle"):
     capability_id: str
 
 
+class CatalogCallback(CallbackData, prefix="catinstall"):
+    slug: str
+
+
+class TestCallback(CallbackData, prefix="captst"):
+    capability_id: str
+
+
 def _remember_preview(token: str, roles: list[str]) -> None:
     now = time.monotonic()
     for existing, (expires_at, _) in list(_PREVIEWS.items()):
@@ -160,17 +168,23 @@ def _skills_keyboard(capabilities: list[dict], project_id: str | None) -> Inline
         else:
             enabled = bool(capability["global_enabled"])
             action = "global"
-        rows.append(
-            [
+        row = [
+            InlineKeyboardButton(
+                text=f"{'Tắt' if enabled else 'Bật'} {capability['name'][:28]}",
+                callback_data=ToggleCallback(
+                    scope=action,
+                    capability_id=capability["id"],
+                ).pack(),
+            )
+        ]
+        if capability.get("kind") == "mcp":
+            row.append(
                 InlineKeyboardButton(
-                    text=f"{'Tắt' if enabled else 'Bật'} {capability['name'][:32]}",
-                    callback_data=ToggleCallback(
-                        scope=action,
-                        capability_id=capability["id"],
-                    ).pack(),
+                    text="Test",
+                    callback_data=TestCallback(capability_id=capability["id"]).pack(),
                 )
-            ]
-        )
+            )
+        rows.append(row)
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
@@ -196,7 +210,7 @@ async def cmd_skills(
         return
 
     if not capabilities:
-        await message.answer("Chưa cài capability nào. Dùng <code>/install &lt;url&gt;</code>.", parse_mode="HTML")
+        await message.answer("Chưa cài capability nào. Dùng <code>/catalog</code> hoặc <code>/install &lt;url&gt;</code>.", parse_mode="HTML")
         return
     lines = ["<b>Skills &amp; MCP</b>"]
     if project_code:
@@ -213,6 +227,83 @@ async def cmd_skills(
         reply_markup=_skills_keyboard(capabilities[:30], project_id),
         parse_mode="HTML",
     )
+
+
+@router.message(Command("catalog"))
+async def cmd_catalog(message: Message, platform: PlatformClient) -> None:
+    try:
+        presets = await platform.request("GET", "/api/v1/capabilities/catalog")
+    except PlatformAPIError as exc:
+        await message.answer(f"Không tải được catalog: {escape(exc.detail)}")
+        return
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"Cài: {preset['name'][:32]}",
+                    callback_data=CatalogCallback(slug=preset["slug"]).pack(),
+                )
+            ]
+            for preset in presets[:15]
+            if not preset.get("installed")
+        ]
+    )
+    await message.answer(
+        "Starter Catalog. Chọn preset để xem Preview; MCP chỉ lưu cấu hình đến khi xác nhận.",
+        reply_markup=keyboard if keyboard.inline_keyboard else None,
+    )
+
+
+@router.callback_query(CatalogCallback.filter())
+async def on_catalog_preview(
+    callback: CallbackQuery,
+    callback_data: CatalogCallback,
+    platform: PlatformClient,
+) -> None:
+    try:
+        preview = await platform.request(
+            "POST",
+            f"/api/v1/capabilities/catalog/{callback_data.slug}/preview",
+        )
+    except PlatformAPIError as exc:
+        await callback.answer(f"Preview lỗi: {exc.detail}", show_alert=True)
+        return
+    _remember_preview(preview["preview_token"], preview["roles"])
+    await callback.answer("Đã tạo Preview.")
+    if callback.message:
+        await callback.message.answer(
+            f"<b>Preview: {escape(preview['name'])}</b>\n"
+            f"{escape(preview.get('description') or '')}\n"
+            f"Roles: <code>{escape(', '.join(preview['roles']))}</code>\n"
+            f"Trust: <code>{escape(preview['trust_level'])}</code>",
+            reply_markup=_install_keyboard(preview["preview_token"]),
+            parse_mode="HTML",
+        )
+
+
+@router.callback_query(TestCallback.filter())
+async def on_capability_test(
+    callback: CallbackQuery,
+    callback_data: TestCallback,
+    platform: PlatformClient,
+) -> None:
+    try:
+        result = await platform.request(
+            "POST",
+            f"/api/v1/capabilities/{callback_data.capability_id}/test",
+        )
+    except PlatformAPIError as exc:
+        await callback.answer(f"Test lỗi: {exc.detail}", show_alert=True)
+        return
+    if result.get("ok"):
+        tools = ", ".join(result.get("tools", [])[:8]) or "không có tool"
+        await callback.answer(f"OK · {result.get('latency_ms', 0)}ms · {tools}", show_alert=True)
+    else:
+        missing = ", ".join(result.get("missing_env_keys", []))
+        message = result.get("reason", "Kết nối thất bại.")
+        if missing:
+            message += f" Missing: {missing}"
+        await callback.answer(message[:190], show_alert=True)
 
 
 @router.callback_query(ToggleCallback.filter(F.scope.in_({"project", "global"})))

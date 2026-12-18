@@ -7,6 +7,8 @@ class SDLCState(TypedDict, total=False):
     task_id: str
     workflow_run_id: str
     autonomy_mode: str
+    plan_only: bool
+    plan_only_completed: bool
     complexity: str
     goal: str
 
@@ -22,6 +24,7 @@ class SDLCState(TypedDict, total=False):
     srs_path: str
     srs_document: str
     feature_list: list[dict]
+    planned_files: list[str]
 
     # Approval Gate
     approval_action: str

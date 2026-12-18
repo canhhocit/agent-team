@@ -12,6 +12,7 @@ from app.services.capability_service import CapabilityService
 from app.services.event_bus import get_event_bus
 from app.services.llm_gateway import LLMGatewayClient
 from app.services.mcp_client import MCPClient
+from app.services.settings_service import SettingsService
 
 TIER_RANK: dict[str, int] = {
     PermissionTier.READ_WORKSPACE.value: 1,
@@ -48,6 +49,7 @@ class AgentRuntime:
         self.gateway = gateway or LLMGatewayClient()
         self.event_publisher = event_publisher or get_event_bus().publish
         self.capabilities = CapabilityService()
+        self.settings_service = SettingsService()
 
     async def publish_event(self, payload: dict[str, Any]) -> None:
         await self.event_publisher(
@@ -107,7 +109,8 @@ class AgentRuntime:
             if skill_context:
                 system_prompt = f"{system_prompt}\n\n[Applicable role skills]\n{skill_context}"
 
-        chosen_model = model_override or agent_def.default_model_alias
+        dynamic_model = await self.settings_service.model_for_role(db, role) if role else None
+        chosen_model = model_override or dynamic_model or agent_def.default_model_alias
         execution = AgentExecution(
             task_id=task_id,
             agent_def_id=agent_def.id,
@@ -144,6 +147,7 @@ class AgentRuntime:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": prompt},
                 ],
+                role=role or "dev",
             )
             execution.model_used = result["model_used"]
             execution.status = "COMPLETED"
@@ -219,6 +223,11 @@ class AgentRuntime:
         async with MCPClient(
             selected.config_json,
             trust_level=selected.trust_level,
+            environment=await self.settings_service.mcp_environment(
+                db,
+                slug=selected.slug,
+                env_keys=(selected.config_json or {}).get("env_keys", []),
+            ),
         ) as client:
             await client.list_tools()
             return await client.call_tool(

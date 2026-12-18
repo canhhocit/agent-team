@@ -103,7 +103,7 @@ async def get_setup_status() -> dict:
         "env_exists": env_path.is_file(),
         "env_path": str(env_path),
         "using_default_token": using_default,
-        "default_token": settings.internal_api_token if using_default else None,
+        "default_token": None,
         "lite_mode": settings.database_url.startswith("sqlite"),
         "has_llm_key": has_llm,
         "has_telegram": bool(settings.telegram_bot_token and settings.telegram_allowed_user_ids),

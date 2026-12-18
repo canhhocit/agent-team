@@ -13,6 +13,7 @@ from app.api.v1 import (
     models,
     observability,
     projects,
+    settings,
     tasks,
     workspace,
 )
@@ -67,6 +68,20 @@ async def lifespan(app: FastAPI):
                     await conn.execute(
                         text("ALTER TABLE tasks ADD COLUMN failure_reason TEXT")
                     )
+                task_migrations = {
+                    "plan_only": "BOOLEAN NOT NULL DEFAULT 0",
+                    "base_commit_sha": "VARCHAR(64)",
+                    "srs_document": "TEXT",
+                    "planned_files_json": "JSON NOT NULL DEFAULT '[]'",
+                    "qa_status": "VARCHAR(32)",
+                    "qa_summary": "TEXT",
+                    "browser_qa_json": "JSON",
+                }
+                for column, sql_type in task_migrations.items():
+                    if column not in task_columns:
+                        await conn.execute(
+                            text(f"ALTER TABLE tasks ADD COLUMN {column} {sql_type}")
+                        )
         if settings.minio_endpoint:
             try:
                 from app.services.storage_s3 import MinIOArtifactStorage
@@ -128,6 +143,7 @@ app.include_router(events.router, prefix="/api/v1", dependencies=v1_deps)
 app.include_router(env_config.router, prefix="/api/v1", dependencies=v1_deps)
 app.include_router(capabilities.router, prefix="/api/v1", dependencies=v1_deps)
 app.include_router(capabilities.project_router, prefix="/api/v1", dependencies=v1_deps)
+app.include_router(settings.router, prefix="/api/v1", dependencies=v1_deps)
 
 _web_ui_dir = _resolve_web_ui_dir()
 if _web_ui_dir is not None:

@@ -13,6 +13,7 @@ import structlog
 from app.core.config import Settings, get_settings
 from app.services.agent_runtime import AgentRuntime
 from app.services.mcp_client import MCPClient, MCPError
+from app.services.settings_service import SettingsService
 from sqlalchemy.ext.asyncio import AsyncSession
 
 BROWSER_QA_SEMAPHORE = asyncio.Semaphore(1)
@@ -236,11 +237,11 @@ class BrowserQARunner:
         env_keys = config.get("env_keys", [])
         if not isinstance(env_keys, list):
             env_keys = []
-        environment = {
-            key: os.environ[key]
-            for key in env_keys
-            if isinstance(key, str) and key in os.environ
-        }
+        environment = await SettingsService().mcp_environment(
+            db,
+            slug=capability.slug,
+            env_keys=env_keys,
+        )
         environment["PLAYWRIGHT_BROWSER_CHANNEL"] = channel
         config["env_keys"] = sorted(set(env_keys) | {"PLAYWRIGHT_BROWSER_CHANNEL"})
 

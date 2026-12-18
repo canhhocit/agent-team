@@ -106,6 +106,13 @@ class Task(Base):
     description: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="QUEUED", nullable=False, index=True)
     failure_reason: Mapped[str | None] = mapped_column(Text)
+    plan_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    base_commit_sha: Mapped[str | None] = mapped_column(String(64))
+    srs_document: Mapped[str | None] = mapped_column(Text)
+    planned_files_json: Mapped[list[str]] = mapped_column(JSONVariant, default=list, nullable=False)
+    qa_status: Mapped[str | None] = mapped_column(String(32))
+    qa_summary: Mapped[str | None] = mapped_column(Text)
+    browser_qa_json: Mapped[dict | None] = mapped_column(JSONVariant)
     autonomy_mode_override: Mapped[str | None] = mapped_column(String(8))
     assigned_team: Mapped[str | None] = mapped_column(String(32))
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -218,6 +225,39 @@ class LlmUsageLog(Base):
     status: Mapped[str] = mapped_column(String(32), default="SUCCESS", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class UsageLog(Base):
+    __tablename__ = "usage_logs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    task_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("tasks.id", ondelete="SET NULL"), index=True
+    )
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    estimated_cost_usd: Mapped[Decimal] = mapped_column(
+        Numeric(10, 6), default=Decimal("0"), nullable=False
+    )
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    is_estimated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class AppSetting(Base):
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(192), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    is_secret: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
 
 

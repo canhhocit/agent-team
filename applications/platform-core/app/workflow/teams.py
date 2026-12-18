@@ -5,6 +5,7 @@ import uuid
 from pathlib import Path
 
 from app.models.enums import PermissionTier
+from app.models.tables import Task
 from app.services.agent_runtime import AgentRuntime
 from app.services.execution_broker import TestExecutionBackend, TestStatus
 from app.services.external_docs import load_external_docs_context
@@ -124,6 +125,17 @@ def _extract_feature_list(srs: str) -> list[dict]:
         if criteria_match and current is not None:
             current["acceptance_criteria"].append(criteria_match.group(1).strip()[:300])
     return features[:50]
+
+
+def _extract_planned_files(srs: str) -> list[str]:
+    files = []
+    for line in srs.splitlines():
+        match = re.match(r"\s*[-*]\s*`?([A-Za-z0-9_./\\-]+\.[A-Za-z0-9_]+)`?\s*$", line)
+        if match:
+            path = match.group(1).replace("\\", "/")
+            if ".." not in Path(path).parts and path not in files:
+                files.append(path)
+    return files[:100]
 
 
 def _correction_agent_for_patch_error(
@@ -328,13 +340,24 @@ async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession)
         if clarification_answers
         else ""
     )
+    plan_only_guidance = (
+        "\n\n[Plan Only] Do not implement or modify files. Include a section "
+        "'Files expected to create or update' listing only relative paths, with no writes."
+        if state.get("plan_only", False)
+        else ""
+    )
     pending_questions = state.get("clarification_questions", [])
     if not clarification_answers and pending_questions:
         clarification_section = (
             "\n\n[Open questions not answered within the configured clarification rounds]\n"
             + "\n".join(f"- {question}" for question in pending_questions[:5])
         )
-    ba_context = repo_context_section + external_docs_section + clarification_section
+    ba_context = (
+        repo_context_section
+        + external_docs_section
+        + clarification_section
+        + plan_only_guidance
+    )
 
     ba_notes: dict[str, str] = {}
 
@@ -388,22 +411,26 @@ async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession)
             ),
         )
 
-    await runtime.require_permission(
-        db,
-        agent_code="ba_lead",
-        required_tier=PermissionTier.WRITE_WORKSPACE,
-    )
-    docs_dir = Path(ws_dir) / "documents"
-    docs_dir.mkdir(parents=True, exist_ok=True)
-    srs_file = docs_dir / f"SRS_{state['task_id'][:8]}.md"
-    srs_file.write_text(srs["content"], encoding="utf-8")
+    srs_path = ""
+    if not state.get("plan_only", False):
+        await runtime.require_permission(
+            db,
+            agent_code="ba_lead",
+            required_tier=PermissionTier.WRITE_WORKSPACE,
+        )
+        docs_dir = Path(ws_dir) / "documents"
+        docs_dir.mkdir(parents=True, exist_ok=True)
+        srs_file = docs_dir / f"SRS_{state['task_id'][:8]}.md"
+        srs_file.write_text(srs["content"], encoding="utf-8")
+        srs_path = str(srs_file)
 
     return {
         "ba_notes": ba_notes,
         "srs_summary": srs["content"][:1500],
-        "srs_path": str(srs_file),
+        "srs_path": srs_path,
         "srs_document": srs["content"],
         "feature_list": _extract_feature_list(srs["content"]),
+        "planned_files": _extract_planned_files(srs["content"]),
     }
 
 
@@ -428,6 +455,11 @@ async def run_dev_team(
     source_dir = Path(ws_dir) / "source"
     git_mgr = GitWorkspaceManager(source_dir)
     branch = git_mgr.ensure_repo_and_branch(f"feat/task-{state['task_id'][:8]}")
+    base_commit_sha = git_mgr.head_commit()
+    task = await db.get(Task, tid)
+    if task is not None:
+        task.base_commit_sha = base_commit_sha
+        await db.commit()
     repo_context = await asyncio.to_thread(build_repo_context, source_dir, state["goal"])
     repo_context_section = (
         "\n\n[Lightweight repository map and relevant source snippets]\n"
@@ -567,6 +599,7 @@ async def run_dev_team(
     def patch_failure(error: PatchApplyError) -> dict:
         return {
             "git_branch": branch,
+            "base_commit_sha": base_commit_sha,
             "dev_changes": f"DEV changes were not applied: {error}"[:800],
             "dev_error": {
                 "code": "PATCH_CORRECTION_FAILED",

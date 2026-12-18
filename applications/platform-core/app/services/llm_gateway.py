@@ -1,4 +1,5 @@
 import asyncio
+import re
 import time
 import uuid
 from decimal import Decimal
@@ -8,7 +9,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.models.tables import LlmUsageLog, Project
+from app.models.tables import LlmUsageLog, Project, UsageLog
+from app.services.settings_service import SettingsService
+from app.services.usage_service import estimate_tokens, estimated_cost
 
 logger = structlog.get_logger(__name__)
 
@@ -25,6 +28,10 @@ def get_llm_semaphore() -> asyncio.Semaphore:
 
 class BudgetExceededError(RuntimeError):
     """Raised when budget enforcement is enabled and project spend hits its cap."""
+
+
+class TokenBudgetExceededError(RuntimeError):
+    """Raised when another LLM turn would exceed the configured per-task token budget."""
 
 
 class LLMGatewayError(RuntimeError):
@@ -87,27 +94,74 @@ class LLMGatewayClient:
                 f"Project {project.code} reached budget limit (${project.budget_limit_usd})"
             )
 
+    async def check_token_budget(self, db: AsyncSession, task_id: uuid.UUID | None) -> None:
+        if task_id is None:
+            return
+        limit = await SettingsService().value(
+            db, "MAX_TOKENS_PER_TASK", get_settings().max_tokens_per_task
+        )
+        if limit <= 0:
+            return
+        used = await db.scalar(
+            select(func.coalesce(func.sum(UsageLog.total_tokens), 0)).where(
+                UsageLog.task_id == task_id
+            )
+        )
+        if int(used or 0) >= limit:
+            raise TokenBudgetExceededError(
+                f"TOKEN_BUDGET_EXCEEDED: task used {int(used or 0)} tokens (limit {limit})."
+            )
+
+    @staticmethod
+    def _safe_error(error: Exception, settings) -> str:
+        value = str(error)
+        secrets_to_redact = (
+            settings.openai_api_key,
+            settings.anthropic_api_key,
+            settings.gemini_api_key,
+            settings.groq_api_key,
+            settings.ninerouter_api_key,
+            settings.litellm_master_key,
+        )
+        for secret in secrets_to_redact:
+            if secret:
+                value = value.replace(secret, f"••••{secret[-4:]}")
+        return re.sub(
+            r"(?i)(authorization|api[_-]?key|token)(\s*[:=]\s*|\s+)([^\s,;]+)",
+            r"\1\2••••",
+            value,
+        )[:500]
+
     async def chat_completion(
         self,
         db: AsyncSession,
         *,
-        project_id: uuid.UUID,
+        project_id: uuid.UUID | None,
         task_id: uuid.UUID | None,
         execution_id: uuid.UUID | None,
         model_alias: str,
         fallback_alias: str | None,
         messages: list[dict[str, str]],
         temperature: float = 0.2,
+        max_tokens: int | None = None,
+        role: str = "dev",
     ) -> dict:
-        await self.check_budget(db, project_id)
+        if project_id is not None:
+            await self.check_budget(db, project_id)
+        await self.check_token_budget(db, task_id)
 
         candidates = [model_alias]
         if fallback_alias and fallback_alias != model_alias:
             candidates.append(fallback_alias)
 
         settings = get_settings()
+        input_text = "\n".join(
+            str(message.get("content", ""))
+            for message in messages
+        )
         last_error: Exception | None = None
         for idx, candidate in enumerate(candidates):
+            await self.check_token_budget(db, task_id)
             start = time.perf_counter()
             provider_used = "litellm"
             try:
@@ -127,6 +181,7 @@ class LLMGatewayClient:
                                         "model": candidate,
                                         "messages": messages,
                                         "temperature": temperature,
+                                        **({"max_tokens": max_tokens} if max_tokens is not None else {}),
                                     },
                                 )
                     except httpx.ConnectError:
@@ -152,6 +207,7 @@ class LLMGatewayClient:
                                     "model": mapped_model,
                                     "messages": messages,
                                     "temperature": temperature,
+                                    **({"max_tokens": max_tokens} if max_tokens is not None else {}),
                                 },
                             )
 
@@ -161,50 +217,83 @@ class LLMGatewayClient:
 
                 data = resp.json()
                 usage = data.get("usage", {})
-                prompt_tokens = int(usage.get("prompt_tokens", 0))
-                completion_tokens = int(usage.get("completion_tokens", 0))
-                cost_usd = Decimal(str(usage.get("total_cost", 0) or 0))
-
+                content = data["choices"][0]["message"]["content"]
+                model_used = data.get("model", candidate)
+                prompt_has_usage = isinstance(usage, dict) and "prompt_tokens" in usage
+                completion_has_usage = isinstance(usage, dict) and "completion_tokens" in usage
+                prompt_tokens = (
+                    int(usage.get("prompt_tokens", 0))
+                    if prompt_has_usage
+                    else estimate_tokens(input_text)
+                )
+                completion_tokens = (
+                    int(usage.get("completion_tokens", 0))
+                    if completion_has_usage
+                    else estimate_tokens(str(content))
+                )
+                is_estimated = not (prompt_has_usage and completion_has_usage)
+                reported_cost = usage.get("total_cost") if isinstance(usage, dict) else None
+                cost_usd = (
+                    Decimal(str(reported_cost))
+                    if reported_cost not in (None, "")
+                    else estimated_cost(model_used, prompt_tokens, completion_tokens)
+                )
+                if project_id is not None:
+                    db.add(
+                        LlmUsageLog(
+                            project_id=project_id,
+                            task_id=task_id,
+                            execution_id=execution_id,
+                            provider=provider_used,
+                            model_id=model_used,
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens,
+                            cost_usd=cost_usd,
+                            latency_ms=latency_ms,
+                            status="SUCCESS" if idx == 0 else "FALLBACK_SUCCESS",
+                        )
+                    )
                 db.add(
-                    LlmUsageLog(
-                        project_id=project_id,
+                    UsageLog(
                         task_id=task_id,
-                        execution_id=execution_id,
-                        provider=provider_used,
-                        model_id=data.get("model", candidate),
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=completion_tokens,
-                        cost_usd=cost_usd,
-                        latency_ms=latency_ms,
-                        status="SUCCESS" if idx == 0 else "FALLBACK_SUCCESS",
+                        role=role if role in {"ba", "dev", "qa"} else "dev",
+                        model=str(model_used)[:128],
+                        input_tokens=prompt_tokens,
+                        output_tokens=completion_tokens,
+                        total_tokens=prompt_tokens + completion_tokens,
+                        estimated_cost_usd=cost_usd,
+                        duration_ms=latency_ms,
+                        is_estimated=is_estimated or reported_cost in (None, ""),
                     )
                 )
                 await db.flush()
-
-                content = data["choices"][0]["message"]["content"]
                 return {
-                    "model_used": data.get("model", candidate),
+                    "model_used": model_used,
                     "content": content,
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "cost_usd": float(cost_usd),
                     "latency_ms": latency_ms,
                 }
+            except TokenBudgetExceededError:
+                raise
             except Exception as exc:
                 latency_ms = int((time.perf_counter() - start) * 1000)
-                last_error = exc
-                logger.warning("llm_call_failed", model=candidate, error=str(exc))
-                db.add(
-                    LlmUsageLog(
-                        project_id=project_id,
-                        task_id=task_id,
-                        execution_id=execution_id,
-                        provider="litellm",
-                        model_id=candidate,
-                        latency_ms=latency_ms,
-                        status="FAILED",
+                safe_error = self._safe_error(exc, settings)
+                last_error = LLMGatewayError(safe_error)
+                logger.warning("llm_call_failed", model=candidate, error=safe_error)
+                if project_id is not None:
+                    db.add(
+                        LlmUsageLog(
+                            project_id=project_id,
+                            task_id=task_id,
+                            execution_id=execution_id,
+                            provider="litellm",
+                            model_id=candidate,
+                            latency_ms=latency_ms,
+                            status="FAILED",
+                        )
                     )
-                )
                 await db.flush()
 
         raise LLMGatewayError(f"All model candidates failed: {last_error}")

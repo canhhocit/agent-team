@@ -1,10 +1,10 @@
 import asyncio
-import os
 import re
 from typing import Any
 
 from app.services.agent_runtime import AgentRuntime
 from app.services.mcp_client import MCPClient, MCPError
+from app.services.settings_service import SettingsService
 from sqlalchemy.ext.asyncio import AsyncSession
 
 MAX_DOCUMENT_LINKS = 8
@@ -128,13 +128,16 @@ def _result_text(result: dict) -> str:
 
 
 async def _read_link(
+    db: AsyncSession,
     runtime: AgentRuntime, capability, url: str, resource_id: str, kind: str
 ) -> str:
-    missing_keys = [
-        key
-        for key in (capability.config_json or {}).get("env_keys", [])
-        if isinstance(key, str) and not os.environ.get(key)
-    ]
+    env_keys = (capability.config_json or {}).get("env_keys", [])
+    environment = await SettingsService().mcp_environment(
+        db,
+        slug=capability.slug,
+        env_keys=env_keys,
+    )
+    missing_keys = [key for key in env_keys if isinstance(key, str) and not environment.get(key)]
     if missing_keys:
         return (
             f"[{kind} {url}: not read; missing OAuth/config credentials: "
@@ -144,6 +147,7 @@ async def _read_link(
         async with MCPClient(
             capability.config_json,
             trust_level=capability.trust_level,
+            environment=environment,
         ) as client:
             tools = await client.list_tools()
             tool = _select_read_tool(tools, kind)
@@ -194,7 +198,7 @@ async def load_external_docs_context(
 
     async def read_item(item: tuple[int, Any, str, str, str]) -> str:
         _, capability, url, resource_id, kind = item
-        return await _read_link(runtime, capability, url, resource_id, kind)
+        return await _read_link(db, runtime, capability, url, resource_id, kind)
 
     semaphore = asyncio.Semaphore(2)
 

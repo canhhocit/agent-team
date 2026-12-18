@@ -51,3 +51,59 @@ class GitWorkspaceManager:
             raise GitPolicyError("Force push to main/master is forbidden in all modes")
         if autonomy_mode == "A":
             raise GitPolicyError("Mode A requires explicit Human Approval before git push")
+
+    def head_commit(self) -> str | None:
+        try:
+            return self._run(["rev-parse", "HEAD"])
+        except RuntimeError:
+            return None
+
+    def rollback_task(
+        self,
+        task_id: str,
+        base_commit_sha: str | None = None,
+    ) -> list[str]:
+        short_id = task_id.replace("-", "")[:8]
+        expected_branch = f"feat/task-{short_id}"
+        current_branch = self._run(["branch", "--show-current"])
+        if current_branch != expected_branch:
+            raise GitPolicyError(
+                f"Rollback is limited to the task's current local branch ({expected_branch})."
+            )
+        if self._run(["status", "--porcelain", "--untracked-files=all"]):
+            raise GitPolicyError("Rollback refused because the workspace has uncommitted changes.")
+        commit_range = (
+            f"{base_commit_sha}..HEAD"
+            if base_commit_sha
+            else "HEAD"
+        )
+        if base_commit_sha:
+            self._run(["merge-base", "--is-ancestor", base_commit_sha, "HEAD"])
+        commits = self._run(
+            [
+                "log",
+                "--format=%H",
+                "--fixed-strings",
+                f"--grep=feat: update project for task {short_id}",
+                commit_range,
+            ]
+        ).splitlines()
+        if not commits:
+            raise GitPolicyError("No committed changes for this task were found on the current branch.")
+        try:
+            self._run(["revert", "--no-edit", "--no-commit", *commits])
+            self._run(["commit", "-m", f"revert: task {short_id}"])
+        except RuntimeError:
+            try:
+                subprocess.run(
+                    ["git", "revert", "--abort"],
+                    cwd=self.source_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            raise
+        return commits

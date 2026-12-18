@@ -83,6 +83,86 @@ class CapabilityService:
             "config": prepared.config,
         }
 
+    def catalog(self, installed_slugs: set[str] | None = None) -> list[dict]:
+        path = self.root / "configs" / "catalog.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CapabilityInstallError("Starter catalog is unavailable or invalid.") from exc
+        presets = data.get("presets") if isinstance(data, dict) else None
+        if not isinstance(presets, list):
+            raise CapabilityInstallError("Starter catalog must contain a presets list.")
+        installed = installed_slugs or set()
+        return [
+            {
+                "slug": item["slug"],
+                "name": item["name"],
+                "kind": item["kind"],
+                "description": item["description"],
+                "roles": item["roles"],
+                "config": {
+                    key: value
+                    for key, value in (item.get("config") or {}).items()
+                    if key not in {"args", "env_keys"}
+                },
+                "installed": item["slug"] in installed,
+            }
+            for item in presets
+            if isinstance(item, dict)
+            and all(key in item for key in ("slug", "name", "kind", "description", "roles"))
+        ]
+
+    async def preview_catalog(self, slug: str) -> dict:
+        catalog = self.catalog()
+        preset = next((item for item in catalog if item["slug"] == slug), None)
+        if preset is None:
+            raise CapabilityInstallError("Starter preset was not found.")
+        raw_catalog = json.loads(
+            (self.root / "configs" / "catalog.json").read_text(encoding="utf-8")
+        )
+        raw_preset = next(
+            item for item in raw_catalog["presets"] if item.get("slug") == slug
+        )
+        source_url = f"catalog://{slug}"
+        if raw_preset["kind"] == "skill":
+            content = raw_preset.get("content")
+            if not isinstance(content, str) or len(content.encode("utf-8")) > MAX_CAPABILITY_BYTES:
+                raise CapabilityInstallError("Starter skill content is invalid or too large.")
+            prepared = self._parse_skill(source_url, content, content.encode("utf-8"))
+        elif raw_preset["kind"] == "mcp":
+            config = raw_preset.get("config")
+            if not isinstance(config, dict):
+                raise CapabilityInstallError("Starter MCP configuration is invalid.")
+            payload = {
+                **config,
+                "name": raw_preset["name"],
+                "slug": slug,
+                "description": raw_preset["description"],
+                "roles": raw_preset["roles"],
+                "trust_level": raw_preset.get("trust_level", "read_only"),
+            }
+            prepared = self._parse_mcp_json(
+                source_url,
+                json.dumps(payload),
+            )
+        else:
+            raise CapabilityInstallError("Unsupported starter preset kind.")
+        self._expire_previews()
+        while len(self._previews) >= MAX_PENDING_PREVIEWS:
+            self._previews.pop(next(iter(self._previews)))
+        token = secrets.token_urlsafe(24)
+        self._previews[token] = (self._clock() + PREVIEW_TTL_SECONDS, prepared)
+        return {
+            "preview_token": token,
+            "kind": prepared.kind,
+            "slug": prepared.slug,
+            "name": prepared.name,
+            "description": prepared.description,
+            "roles": prepared.roles,
+            "trust_level": prepared.trust_level,
+            "config": prepared.config,
+        }
+
     async def confirm_install(
         self,
         db: AsyncSession,
@@ -490,6 +570,8 @@ class CapabilityService:
         ):
             raise CapabilityInstallError("env_keys must contain valid environment variable names.")
         config["env_keys"] = sorted(set(env_keys))
+        if value.get("requires_browser") is True:
+            config["requires_browser"] = True
         roles = cls._validate_roles(value.get("roles", ["ba", "dev", "qa"]))
         name = str(name or value.get("name") or config.get("url") or config.get("command") or "MCP server")
         description = str(value.get("description", f"MCP {transport} server"))[:2000]
