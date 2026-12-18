@@ -337,6 +337,88 @@ async def test_lite_mode_sends_epic_telegram_notice_without_redis(monkeypatch):
     assert "&lt;script&gt;" in payload["text"]
 
 
+@pytest.mark.parametrize(
+    "task_status",
+    [
+        TaskStatus.WAITING_APPROVAL.value,
+        TaskStatus.PAUSED.value,
+        "BA_CLARIFICATION_REQUIRED",
+    ],
+)
+@pytest.mark.asyncio
+async def test_on_task_finished_ignores_non_terminal_status(
+    epic_db, task_status
+):
+    db, project = epic_db
+    epic = await _create_epic(
+        db, project, status=EpicStatus.RUNNING.value
+    )
+    subtask = EpicSubtask(
+        epic_id=epic.id,
+        seq_order=1,
+        title="Wait safely",
+        prompt="Keep epic state unchanged.",
+        depends_on_json=[],
+        risk_level="low",
+        risk_reasons_json=[],
+        requires_approval=False,
+        status=EpicSubtaskStatus.QUEUED.value,
+    )
+    db.add(subtask)
+    await db.flush()
+    task = Task(
+        project_id=project.id,
+        epic_id=epic.id,
+        epic_seq_order=1,
+        title=subtask.title,
+        description=subtask.prompt,
+        status=task_status,
+    )
+    db.add(task)
+    await db.flush()
+    subtask.task_id = task.id
+    await db.commit()
+
+    await EpicService(workflow_runner=FakeWorkflowRunner()).on_task_finished(
+        db, task.id
+    )
+
+    assert (await db.get(Epic, epic.id)).status == EpicStatus.RUNNING.value
+    assert (
+        await db.get(EpicSubtask, subtask.id)
+    ).status == EpicSubtaskStatus.QUEUED.value
+
+
+@pytest.mark.asyncio
+async def test_patch_missing_epic_subtask_returns_404(epic_db):
+    db, project = epic_db
+    epic = await _create_epic(
+        db, project, status=EpicStatus.WAITING_PLAN_APPROVAL.value
+    )
+    factory = async_sessionmaker(db.bind, class_=AsyncSession, expire_on_commit=False)
+
+    async def override_get_db():
+        async with factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    transport = ASGITransport(app=app, client=("127.0.0.1", 12345))
+    headers = {"X-Internal-Token": get_settings().internal_api_token}
+    missing_subtask_id = uuid.uuid4()
+
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.patch(
+                f"/api/v1/epics/{epic.id}/subtasks/{missing_subtask_id}",
+                headers=headers,
+                json={"title": "Updated title"},
+            )
+        assert response.status_code == 404
+        assert "Epic subtask not found" in response.text
+    finally:
+        app.dependency_overrides.clear()
+
+
 @pytest.mark.asyncio
 async def test_epic_routes_reject_non_loopback_requests(epic_db, monkeypatch):
     db, _project = epic_db

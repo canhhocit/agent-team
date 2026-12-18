@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -556,6 +557,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--notes", default="", help="Short note attached to the run.")
     parser.add_argument("--max-tokens", type=int, help="Override the token budget per task.")
     parser.add_argument(
+        "--delay",
+        type=float,
+        default=0,
+        help="Seconds between real tasks (default 0; 3-5 seconds recommended for workflow runs).",
+    )
+    parser.add_argument(
         "--node-modules",
         type=Path,
         help="External node_modules directory to link into temporary Node fixtures.",
@@ -564,12 +571,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.max_tokens is not None and args.max_tokens < 0:
         parser.error("--max-tokens cannot be negative.")
+    if not math.isfinite(args.delay) or args.delay < 0:
+        parser.error("--delay must be a finite, non-negative number.")
     if args.compare and (args.all or args.only or args.dry_run):
         parser.error("--compare cannot be combined with task selection or --dry-run.")
     if not args.compare and not (args.all or args.only):
         parser.error("Choose --all, --only, or --compare.")
     if args.dry_run and args.node_modules:
         parser.error("--node-modules is only used for a real workflow run.")
+    if args.dry_run and args.delay:
+        parser.error("--delay only applies to real workflow runs.")
     return args
 
 
@@ -738,11 +749,14 @@ async def run_workflow_tasks(
     fixtures_root: Path = FIXTURES_DIR,
     notes: str = "",
     max_tokens: int | None = None,
+    delay_seconds: float = 0,
     node_modules_path: Path | None = None,
     temp_dir_factory: Callable[..., Any] = tempfile.TemporaryDirectory,
 ) -> tuple[str, list[dict[str, Any]]]:
     if node_modules_path is not None and not node_modules_path.is_dir():
         raise EvalError(f"External node_modules directory does not exist: {node_modules_path}.")
+    if not math.isfinite(delay_seconds) or delay_seconds < 0:
+        raise EvalError("Delay between tasks must be a finite, non-negative number.")
     run_id = str(uuid.uuid4())
     results: list[dict[str, Any]] = []
     deferred_cleanup: list[Any] = []
@@ -801,7 +815,7 @@ async def run_workflow_tasks(
             await runner.startup()
             models = await _read_run_models(core)
             _insert_run(database_path, run_id=run_id, notes=notes, models=models)
-            for task_spec in tasks:
+            for task_index, task_spec in enumerate(tasks):
                 temporary = temp_dir_factory(prefix=f"aiteam-{task_spec['id'].lower()}-")
                 started = time.perf_counter()
                 timed_out = False
@@ -883,6 +897,8 @@ async def run_workflow_tasks(
                             temporary.cleanup()
                 if timed_out:
                     break
+                if delay_seconds and task_index < len(tasks) - 1:
+                    await asyncio.sleep(delay_seconds)
         finally:
             try:
                 if runner is not None:
@@ -925,6 +941,7 @@ def main(argv: list[str] | None = None) -> int:
                     database_path=args.db,
                     notes=args.notes,
                     max_tokens=args.max_tokens,
+                    delay_seconds=args.delay,
                     node_modules_path=args.node_modules,
                 )
             )

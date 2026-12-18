@@ -112,3 +112,26 @@ async def test_epic_risk_event_sends_safe_telegram_notification():
     assert "HIGH" in bot.messages[0]["text"]
     assert "<script>" not in bot.messages[0]["text"]
     assert bot.messages[0]["parse_mode"] == "HTML"
+
+
+async def test_task_failed_event_escapes_error_html():
+    class FakeBot:
+        def __init__(self):
+            self.messages = []
+
+        async def send_message(self, **kwargs):
+            self.messages.append(kwargs)
+
+    bot = FakeBot()
+    await _dispatch_event(
+        bot,
+        {
+            "type": "TASK_FAILED",
+            "user_id": 42,
+            "error": "<b>QA failed</b>",
+        },
+    )
+
+    assert len(bot.messages) == 1
+    assert "&lt;b&gt;QA failed&lt;/b&gt;" in bot.messages[0]["text"]
+    assert "<b>QA failed</b>" not in bot.messages[0]["text"]

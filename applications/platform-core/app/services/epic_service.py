@@ -461,150 +461,166 @@ class EpicService:
         self, db: AsyncSession, epic_id: uuid.UUID
     ) -> dict[str, Any]:
         loop_id = id(asyncio.get_running_loop())
-        lock = self._dispatch_locks.setdefault((loop_id, epic_id), asyncio.Lock())
-        async with lock:
-            epic = await db.get(Epic, epic_id)
-            if epic is None:
-                raise ValueError("Epic not found.")
-            if epic.status != EpicStatus.RUNNING.value:
-                return {"status": epic.status, "dispatched": False}
-
-            subtasks = list(
-                (
-                    await db.scalars(
-                        select(EpicSubtask)
-                        .where(EpicSubtask.epic_id == epic.id)
-                        .order_by(EpicSubtask.seq_order)
-                    )
-                ).all()
-            )
-            if any(item.status == EpicSubtaskStatus.FAILED.value for item in subtasks):
-                epic.status = EpicStatus.PAUSED.value
-                await db.commit()
-                return {"status": epic.status, "dispatched": False}
-            if any(
-                item.status
-                in {
-                    EpicSubtaskStatus.QUEUED.value,
-                    EpicSubtaskStatus.RUNNING.value,
-                    EpicSubtaskStatus.WAITING_APPROVAL.value,
+        lock_key = (loop_id, epic_id)
+        lock = self._dispatch_locks.setdefault(lock_key, asyncio.Lock())
+        terminal_status = False
+        try:
+            async with lock:
+                result = await self._dispatch_next_ready_subtasks_locked(db, epic_id)
+                terminal_status = result["status"] in {
+                    EpicStatus.COMPLETED.value,
+                    EpicStatus.CANCELLED.value,
                 }
-                for item in subtasks
-            ):
-                return {"status": epic.status, "dispatched": False}
-            if subtasks and all(
-                item.status
-                in {EpicSubtaskStatus.COMPLETED.value, EpicSubtaskStatus.SKIPPED.value}
-                for item in subtasks
-            ):
-                epic.status = EpicStatus.COMPLETED.value
-                project = await self._project_for_epic(db, epic)
-                await db.commit()
-                await self._publish(
-                    {
-                        "type": "EPIC_COMPLETED",
-                        "user_id": project.created_by,
-                        "project_code": project.code,
-                        "epic_id": str(epic.id),
-                        "title": epic.title,
-                    }
+            return result
+        finally:
+            if terminal_status and self._dispatch_locks.get(lock_key) is lock:
+                self._dispatch_locks.pop(lock_key, None)
+
+    async def _dispatch_next_ready_subtasks_locked(
+        self, db: AsyncSession, epic_id: uuid.UUID
+    ) -> dict[str, Any]:
+        epic = await db.get(Epic, epic_id)
+        if epic is None:
+            raise ValueError("Epic not found.")
+        if epic.status != EpicStatus.RUNNING.value:
+            return {"status": epic.status, "dispatched": False}
+
+        subtasks = list(
+            (
+                await db.scalars(
+                    select(EpicSubtask)
+                    .where(EpicSubtask.epic_id == epic.id)
+                    .order_by(EpicSubtask.seq_order)
                 )
-                return {"status": epic.status, "dispatched": False}
-
-            completed_orders = {
-                item.seq_order
-                for item in subtasks
-                if item.status == EpicSubtaskStatus.COMPLETED.value
-            }
-            ready = next(
-                (
-                    item
-                    for item in subtasks
-                    if item.status == EpicSubtaskStatus.PENDING.value
-                    and set(item.depends_on_json or []).issubset(completed_orders)
-                ),
-                None,
-            )
-            if ready is None:
-                return {"status": epic.status, "dispatched": False}
-
-            project = await self._project_for_epic(db, epic)
-            if ready.requires_approval:
-                ready.status = EpicSubtaskStatus.WAITING_APPROVAL.value
-                await db.commit()
-                await self._publish(
-                    {
-                        "type": "EPIC_SUBTASK_APPROVAL",
-                        "user_id": project.created_by,
-                        "project_code": project.code,
-                        "epic_id": str(epic.id),
-                        "epic_title": epic.title,
-                        "subtask_id": str(ready.id),
-                        "seq_order": ready.seq_order,
-                        "title": ready.title,
-                        "risk_level": ready.risk_level,
-                        "risk_reasons": ready.risk_reasons_json or [],
-                    }
-                )
-                return {
-                    "status": epic.status,
-                    "dispatched": False,
-                    "waiting_approval": str(ready.id),
-                }
-
-            task = Task(
-                project_id=epic.project_id,
-                epic_id=epic.id,
-                epic_seq_order=ready.seq_order,
-                max_tokens_override=epic.max_tokens_per_subtask,
-                title=ready.title,
-                description=ready.prompt,
-                status=TaskStatus.QUEUED.value,
-                autonomy_mode_override=epic.autonomy_mode,
-                max_retries=3,
-            )
-            db.add(task)
-            await db.flush()
-            ready.task_id = task.id
-            ready.status = EpicSubtaskStatus.QUEUED.value
+            ).all()
+        )
+        if any(item.status == EpicSubtaskStatus.FAILED.value for item in subtasks):
+            epic.status = EpicStatus.PAUSED.value
             await db.commit()
+            return {"status": epic.status, "dispatched": False}
+        if any(
+            item.status
+            in {
+                EpicSubtaskStatus.QUEUED.value,
+                EpicSubtaskStatus.RUNNING.value,
+                EpicSubtaskStatus.WAITING_APPROVAL.value,
+            }
+            for item in subtasks
+        ):
+            return {"status": epic.status, "dispatched": False}
+        if subtasks and all(
+            item.status
+            in {EpicSubtaskStatus.COMPLETED.value, EpicSubtaskStatus.SKIPPED.value}
+            for item in subtasks
+        ):
+            epic.status = EpicStatus.COMPLETED.value
+            project = await self._project_for_epic(db, epic)
+            await db.commit()
+            await self._publish(
+                {
+                    "type": "EPIC_COMPLETED",
+                    "user_id": project.created_by,
+                    "project_code": project.code,
+                    "epic_id": str(epic.id),
+                    "title": epic.title,
+                }
+            )
+            return {"status": epic.status, "dispatched": False}
 
-            runner = self.workflow_runner
-            if runner is None:
-                from app.services.workflow_runner import WorkflowRunner
+        completed_orders = {
+            item.seq_order
+            for item in subtasks
+            if item.status == EpicSubtaskStatus.COMPLETED.value
+        }
+        ready = next(
+            (
+                item
+                for item in subtasks
+                if item.status == EpicSubtaskStatus.PENDING.value
+                and set(item.depends_on_json or []).issubset(completed_orders)
+            ),
+            None,
+        )
+        if ready is None:
+            return {"status": epic.status, "dispatched": False}
 
-                runner = WorkflowRunner.get()
-            try:
-                runner.schedule_start(
-                    task.id,
-                    project.created_by,
-                    project_id=str(project.id),
-                )
-            except Exception as exc:
-                logger.exception("epic_subtask_schedule_failed", epic_id=str(epic.id))
-                task.status = TaskStatus.FAILED.value
-                task.failure_reason = f"Could not schedule epic subtask: {exc}"[:2000]
-                ready.status = EpicSubtaskStatus.FAILED.value
-                epic.status = EpicStatus.PAUSED.value
-                await db.commit()
-                await self._publish(
-                    {
-                        "type": "EPIC_PAUSED",
-                        "user_id": project.created_by,
-                        "project_code": project.code,
-                        "epic_id": str(epic.id),
-                        "title": epic.title,
-                        "subtask_title": ready.title,
-                        "reason": "Could not schedule the subtask.",
-                    }
-                )
-                return {"status": epic.status, "dispatched": False}
+        project = await self._project_for_epic(db, epic)
+        if ready.requires_approval:
+            ready.status = EpicSubtaskStatus.WAITING_APPROVAL.value
+            await db.commit()
+            await self._publish(
+                {
+                    "type": "EPIC_SUBTASK_APPROVAL",
+                    "user_id": project.created_by,
+                    "project_code": project.code,
+                    "epic_id": str(epic.id),
+                    "epic_title": epic.title,
+                    "subtask_id": str(ready.id),
+                    "seq_order": ready.seq_order,
+                    "title": ready.title,
+                    "risk_level": ready.risk_level,
+                    "risk_reasons": ready.risk_reasons_json or [],
+                }
+            )
             return {
                 "status": epic.status,
-                "dispatched": True,
-                "task_id": str(task.id),
-                "subtask_id": str(ready.id),
+                "dispatched": False,
+                "waiting_approval": str(ready.id),
             }
+
+        task = Task(
+            project_id=epic.project_id,
+            epic_id=epic.id,
+            epic_seq_order=ready.seq_order,
+            max_tokens_override=epic.max_tokens_per_subtask,
+            title=ready.title,
+            description=ready.prompt,
+            status=TaskStatus.QUEUED.value,
+            autonomy_mode_override=epic.autonomy_mode,
+            max_retries=3,
+        )
+        db.add(task)
+        await db.flush()
+        ready.task_id = task.id
+        ready.status = EpicSubtaskStatus.QUEUED.value
+        await db.commit()
+
+        runner = self.workflow_runner
+        if runner is None:
+            from app.services.workflow_runner import WorkflowRunner
+
+            runner = WorkflowRunner.get()
+        try:
+            runner.schedule_start(
+                task.id,
+                project.created_by,
+                project_id=str(project.id),
+            )
+        except Exception as exc:
+            logger.exception("epic_subtask_schedule_failed", epic_id=str(epic.id))
+            task.status = TaskStatus.FAILED.value
+            task.failure_reason = f"Could not schedule epic subtask: {exc}"[:2000]
+            ready.status = EpicSubtaskStatus.FAILED.value
+            epic.status = EpicStatus.PAUSED.value
+            await db.commit()
+            await self._publish(
+                {
+                    "type": "EPIC_PAUSED",
+                    "user_id": project.created_by,
+                    "project_code": project.code,
+                    "epic_id": str(epic.id),
+                    "title": epic.title,
+                    "subtask_title": ready.title,
+                    "reason": "Could not schedule the subtask.",
+                }
+            )
+            return {"status": epic.status, "dispatched": False}
+        return {
+            "status": epic.status,
+            "dispatched": True,
+            "task_id": str(task.id),
+            "subtask_id": str(ready.id),
+        }
 
     async def approve_plan(
         self, db: AsyncSession, epic_id: uuid.UUID
@@ -728,41 +744,67 @@ class EpicService:
         return await self.dispatch_next_ready_subtasks(db, epic.id)
 
     async def cancel_epic(self, db: AsyncSession, epic_id: uuid.UUID) -> Epic:
-        epic = await db.get(Epic, epic_id)
-        if epic is None:
-            raise ValueError("Epic not found.")
-        if epic.status in {EpicStatus.COMPLETED.value, EpicStatus.CANCELLED.value}:
-            raise ValueError(f"Epic cannot be cancelled from {epic.status}.")
-        subtasks = await db.scalars(
-            select(EpicSubtask).where(
-                EpicSubtask.epic_id == epic.id,
-                EpicSubtask.status.in_(
-                    [
-                        EpicSubtaskStatus.PENDING.value,
-                        EpicSubtaskStatus.WAITING_APPROVAL.value,
-                    ]
-                ),
-            )
-        )
-        for subtask in subtasks:
-            subtask.status = EpicSubtaskStatus.SKIPPED.value
-        epic.status = EpicStatus.CANCELLED.value
-        await db.commit()
-        project = await self._project_for_epic(db, epic)
-        await self._publish(
-            {
-                "type": "EPIC_CANCELLED",
-                "user_id": project.created_by,
-                "project_code": project.code,
-                "epic_id": str(epic.id),
-                "title": epic.title,
-            }
-        )
-        return epic
+        loop_id = id(asyncio.get_running_loop())
+        lock_key = (loop_id, epic_id)
+        lock = self._dispatch_locks.setdefault(lock_key, asyncio.Lock())
+        epic = None
+        try:
+            async with lock:
+                epic = await db.get(Epic, epic_id)
+                if epic is None:
+                    raise ValueError("Epic not found.")
+                if epic.status in {
+                    EpicStatus.COMPLETED.value,
+                    EpicStatus.CANCELLED.value,
+                }:
+                    raise ValueError(f"Epic cannot be cancelled from {epic.status}.")
+                subtasks = await db.scalars(
+                    select(EpicSubtask).where(
+                        EpicSubtask.epic_id == epic.id,
+                        EpicSubtask.status.in_(
+                            [
+                                EpicSubtaskStatus.PENDING.value,
+                                EpicSubtaskStatus.WAITING_APPROVAL.value,
+                            ]
+                        ),
+                    )
+                )
+                for subtask in subtasks:
+                    subtask.status = EpicSubtaskStatus.SKIPPED.value
+                epic.status = EpicStatus.CANCELLED.value
+                await db.commit()
+                project = await self._project_for_epic(db, epic)
+                await self._publish(
+                    {
+                        "type": "EPIC_CANCELLED",
+                        "user_id": project.created_by,
+                        "project_code": project.code,
+                        "epic_id": str(epic.id),
+                        "title": epic.title,
+                    }
+                )
+            return epic
+        finally:
+            if (
+                epic is not None
+                and epic.status == EpicStatus.CANCELLED.value
+                and self._dispatch_locks.get(lock_key) is lock
+            ):
+                self._dispatch_locks.pop(lock_key, None)
 
     async def on_task_finished(self, db: AsyncSession, task_id: uuid.UUID) -> None:
         task = await db.get(Task, task_id)
-        if task is None or task.epic_id is None:
+        if (
+            task is None
+            or task.epic_id is None
+            or task.status
+            not in {
+                TaskStatus.COMPLETED.value,
+                TaskStatus.PLAN_COMPLETED.value,
+                TaskStatus.FAILED.value,
+                TaskStatus.CANCELLED.value,
+            }
+        ):
             return
         epic = await db.get(Epic, task.epic_id)
         subtask = await db.scalar(

@@ -2,7 +2,9 @@ import asyncio
 import re
 import time
 import uuid
+from datetime import UTC, datetime
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 
 import httpx
 import structlog
@@ -67,8 +69,14 @@ class LLMGatewayClient:
         self._transport = transport
 
     def _resolve_direct_provider(self, settings, candidate: str) -> tuple[str, str, str, str] | None:
-        if settings.ninerouter_api_base and settings.ninerouter_api_key:
-            return ("ninerouter", settings.ninerouter_api_base.rstrip("/"), settings.ninerouter_api_key, candidate)
+        if settings.ninerouter_api_base:
+            if settings.ninerouter_api_key:
+                return ("ninerouter", settings.ninerouter_api_base.rstrip("/"), settings.ninerouter_api_key, candidate)
+            logger.debug(
+                "llm_provider_skipped_missing_credentials",
+                provider="ninerouter",
+                model=candidate,
+            )
         if settings.groq_api_key:
             model = DIRECT_ALIAS_MAP["groq"].get(candidate, candidate)
             return ("groq", "https://api.groq.com/openai/v1", settings.groq_api_key, model)
@@ -78,7 +86,50 @@ class LLMGatewayClient:
         if settings.openai_api_key:
             model = DIRECT_ALIAS_MAP["openai"].get(candidate, candidate)
             return ("openai", "https://api.openai.com/v1", settings.openai_api_key, model)
+        logger.debug(
+            "llm_direct_provider_unavailable",
+            model=candidate,
+            reason="No direct provider has usable credentials.",
+        )
         return None
+
+    @staticmethod
+    def _rate_limit_delay(response: httpx.Response, retry_index: int) -> float:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                seconds = float(retry_after)
+            except ValueError:
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=UTC)
+                    seconds = (retry_at - datetime.now(UTC)).total_seconds()
+                except (TypeError, ValueError, OverflowError):
+                    seconds = float(2**retry_index)
+        else:
+            seconds = float(2**retry_index)
+        return min(max(seconds, 0.0), 15.0)
+
+    async def _post_with_rate_limit_retry(
+        self,
+        client: httpx.AsyncClient,
+        endpoint: str,
+        payload: dict,
+    ) -> httpx.Response:
+        response = None
+        for retry_index in range(3):
+            response = await client.post(endpoint, json=payload)
+            if response.status_code != 429 or retry_index == 2:
+                return response
+            delay = self._rate_limit_delay(response, retry_index)
+            logger.debug(
+                "llm_rate_limit_retry",
+                retry=retry_index + 1,
+                delay_seconds=delay,
+            )
+            await asyncio.sleep(delay)
+        return response
 
     async def check_budget(self, db: AsyncSession, project_id: uuid.UUID) -> None:
         project = await db.scalar(select(Project).where(Project.id == project_id))
@@ -182,9 +233,10 @@ class LLMGatewayClient:
                                 timeout=120.0,
                                 transport=self._transport,
                             ) as client:
-                                resp = await client.post(
+                                resp = await self._post_with_rate_limit_retry(
+                                    client,
                                     "/v1/chat/completions",
-                                    json={
+                                    {
                                         "model": candidate,
                                         "messages": messages,
                                         "temperature": temperature,
@@ -197,9 +249,10 @@ class LLMGatewayClient:
                 if resp is None:
                     direct = self._resolve_direct_provider(settings, candidate)
                     if direct is None:
-                        raise LLMGatewayError(
-                            "LiteLLM không khả dụng và chưa cấu hình API key trực tiếp (GROQ/GEMINI/OPENAI/NINEROUTER) trong .env"
+                        last_error = LLMGatewayError(
+                            "No configured LLM provider has usable credentials."
                         )
+                        continue
                     provider_used, base_url, api_key, mapped_model = direct
                     async with get_llm_semaphore():
                         async with httpx.AsyncClient(
@@ -208,9 +261,10 @@ class LLMGatewayClient:
                             timeout=120.0,
                             transport=self._transport,
                         ) as client:
-                            resp = await client.post(
+                            resp = await self._post_with_rate_limit_retry(
+                                client,
                                 "/chat/completions",
-                                json={
+                                {
                                     "model": mapped_model,
                                     "messages": messages,
                                     "temperature": temperature,

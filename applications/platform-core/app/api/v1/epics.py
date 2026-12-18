@@ -221,7 +221,13 @@ async def update_epic_subtask(
             status_code=status.HTTP_409_CONFLICT,
             detail="Subtasks can only be edited while the plan awaits approval.",
         )
-    subtask = await epic_service._get_subtask(db, epic_id, subtask_id)
+    try:
+        subtask = await epic_service._get_subtask(db, epic_id, subtask_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
     updates = payload.model_dump(exclude_unset=True)
     if not updates:
         raise HTTPException(

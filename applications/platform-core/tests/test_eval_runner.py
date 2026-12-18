@@ -9,11 +9,18 @@ if str(ROOT) not in sys.path:
 
 from evals.run_eval import (
     _insert_run,
+    _parse_args,
     _store_result,
     compare_runs,
     load_tasks,
     run_dry_run,
 )
+
+
+def test_eval_delay_argument_defaults_and_validates():
+    assert _parse_args(["--dry-run", "--all"]).delay == 0
+    assert _parse_args(["--only", "E01", "--delay", "3"]).delay == 3
+    assert _parse_args(["--only", "E01", "--delay", "5.5"]).delay == 5.5
 
 
 def test_tasks_catalog_has_ten_valid_benchmark_tasks():

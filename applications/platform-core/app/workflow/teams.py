@@ -49,11 +49,19 @@ async def analyze_ba_clarifications(
         task_id=task_id,
         workflow_run_id=workflow_run_id,
         prompt=(
-            "Check only for material ambiguity, contradiction, or missing decisions that block "
-            "a useful implementation. Do not repeat resolved questions or ask cosmetic or "
-            "inferable questions. Re-check the requirements after all prior answers. Return exactly "
-            'one JSON object: {"clarification_questions": ["short question"]}. Use an empty array '
-            "when the request is sufficiently clear.\n\n"
+            "Default to needs_clarification=false. For a concrete technical request that names "
+            "an endpoint, function, bug, desired behavior, or a small-repository change, do not "
+            "stop for clarification; proceed with safe, conventional assumptions. Ask a question "
+            "only when the core goal is genuinely unclear and cannot be inferred safely from the "
+            "repository, or when source documents directly contradict each other. For optional "
+            "details, choose a minimal safe default and record the assumption in the SRS. "
+            "Examples: 'Add POST /items with validation' and 'Fix division by zero in "
+            "calculate_discount' are clear; 'Make a statistics page look nice' is not. Do not "
+            "ask cosmetic, implementation-choice, or already-answered questions. Re-check prior "
+            "answers before asking again. Return exactly one JSON object with this shape: "
+            '{"needs_clarification": false, "clarification_questions": []}. Set the boolean '
+            "true only for a blocking ambiguity or direct contradiction, and include only the "
+            "short questions needed to resolve it. When false, the questions array must be empty.\n\n"
             f"[Prior clarification history]\n"
             f"{json.dumps(state.get('clarification_history', []), ensure_ascii=False)}\n\n"
             f"[User request]\n{goal}\n\n"
@@ -68,6 +76,8 @@ async def analyze_ba_clarifications(
         if isinstance(analysis, dict)
         else []
     )
+    if not isinstance(analysis, dict) or analysis.get("needs_clarification") is not True:
+        questions = []
     if not isinstance(questions, list) or not all(isinstance(item, str) for item in questions):
         questions = []
     normalized_questions = [item.strip()[:400] for item in questions if item.strip()][:5]
@@ -465,6 +475,13 @@ async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession)
         "\n\n[Lightweight repository map and relevant source snippets]\n"
         f"{repo_context}"
     )
+    decision_policy_section = (
+        "\n\n[Assumptions policy]\n"
+        "Do not block implementation on optional details that can be resolved safely. "
+        "Choose minimal, conventional defaults and state those assumptions explicitly in "
+        "the SRS and acceptance criteria. Ask for clarification only when the core goal is "
+        "unclear or source requirements directly conflict."
+    )
     external_docs_context = state.get("external_docs_context", "")
     external_docs_section = (
         f"\n\n[External Google Docs/Sheets context]\n{external_docs_context}"
@@ -491,6 +508,7 @@ async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession)
         )
     ba_context = (
         repo_context_section
+        + decision_policy_section
         + external_docs_section
         + clarification_section
         + plan_only_guidance

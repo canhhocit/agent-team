@@ -114,7 +114,10 @@ async def _dispatch_event(bot: Bot, data: dict) -> None:
     elif ev_type == "TASK_FAILED":
         await bot.send_message(
             chat_id=user_id,
-            text=f"<b>Task gặp lỗi:</b>\n<code>{data.get('error', 'Unknown error')}</code>",
+            text=(
+                f"<b>Task gặp lỗi:</b>\n"
+                f"<code>{escape(str(data.get('error', 'Unknown error')))}</code>"
+            ),
             parse_mode="HTML",
         )
 

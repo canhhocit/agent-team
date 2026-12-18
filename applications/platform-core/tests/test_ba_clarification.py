@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from app.workflow import teams
 from app.services import external_docs
 from app.workflow import graph as graph_module
 from app.workflow.graph import build_sdlc_graph
@@ -172,6 +173,84 @@ def test_clarification_json_can_be_extracted_from_explanatory_text():
         "clarification_questions": ["Which authentication provider?"]
     }
     assert _parse_clarification_json("not JSON at all") == {}
+
+
+async def test_concrete_request_prompt_defaults_to_no_clarification(monkeypatch):
+    captured = {}
+
+    class FakeRuntime:
+        async def run_agent(self, db, **kwargs):
+            captured.update(kwargs)
+            return {
+                "content": (
+                    '{"needs_clarification":false,"clarification_questions":[]}'
+                )
+            }
+
+    def repo_context(*_args):
+        return "FastAPI app; GET /items"
+
+    async def external_context(*_args, **_kwargs):
+        return ""
+
+    monkeypatch.setattr(teams, "build_repo_context", repo_context)
+    monkeypatch.setattr(teams, "load_external_docs_context", external_context)
+    monkeypatch.setattr(teams, "ensure_project_workspace", lambda _code: "/tmp/project")
+
+    state = {
+        "project_id": "00000000-0000-0000-0000-000000000001",
+        "task_id": "00000000-0000-0000-0000-000000000002",
+        "workflow_run_id": "00000000-0000-0000-0000-000000000003",
+        "project_code": "eval-project",
+        "goal": "Add POST /items with Pydantic validation.",
+        "clarification_history": [],
+    }
+
+    result = await teams.analyze_ba_clarifications(
+        state, FakeRuntime(), object()
+    )
+
+    assert result["clarification_questions"] == []
+    assert "Default to needs_clarification=false" in captured["prompt"]
+    assert "Make a statistics page look nice" in captured["prompt"]
+
+
+async def test_ambiguous_request_prompt_can_trigger_clarification(monkeypatch):
+    class FakeRuntime:
+        async def run_agent(self, db, **kwargs):
+            return {
+                "content": (
+                    '{"needs_clarification":true,'
+                    '"clarification_questions":["Which statistics should be displayed?"]}'
+                )
+            }
+
+    monkeypatch.setattr(
+        teams, "build_repo_context", lambda *_args: "Plain HTML task board"
+    )
+
+    async def external_context(*_args, **_kwargs):
+        return ""
+
+    monkeypatch.setattr(teams, "load_external_docs_context", external_context)
+    monkeypatch.setattr(teams, "ensure_project_workspace", lambda _code: "/tmp/project")
+
+    state = {
+        "project_id": "00000000-0000-0000-0000-000000000001",
+        "task_id": "00000000-0000-0000-0000-000000000002",
+        "workflow_run_id": "00000000-0000-0000-0000-000000000003",
+        "project_code": "eval-project",
+        "goal": "Làm trang thống kê cho đẹp.",
+        "clarification_history": [],
+    }
+
+    result = await teams.analyze_ba_clarifications(
+        state, FakeRuntime(), object()
+    )
+
+    assert result["clarification_questions"] == [
+        "Which statistics should be displayed?"
+    ]
 
 
 @pytest.mark.parametrize(

@@ -8,7 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.config import get_settings
 from app.db.base import Base
 from app.models.tables import Project, Task, UsageLog
-from app.services.llm_gateway import LLMGatewayClient, TokenBudgetExceededError
+from app.services.llm_gateway import (
+    LLMGatewayClient,
+    LLMGatewayError,
+    TokenBudgetExceededError,
+)
 from app.services.settings_service import SettingsService
 from app.services.usage_service import task_usage_summary
 
@@ -125,3 +129,99 @@ async def test_task_token_budget_blocks_the_next_llm_call(usage_db, monkeypatch)
     with pytest.raises(TokenBudgetExceededError, match="TOKEN_BUDGET_EXCEEDED"):
         await gateway.chat_completion(db, **kwargs)
     assert requests == 1
+
+
+async def test_http_429_retries_and_honors_retry_after(usage_db, monkeypatch):
+    db, project, task = usage_db
+    settings = get_settings()
+    monkeypatch.setattr(settings, "litellm_url", "")
+    monkeypatch.setattr(settings, "openai_api_key", "test-key")
+    monkeypatch.setattr(settings, "groq_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "ninerouter_api_key", "")
+    monkeypatch.setattr(settings, "ninerouter_api_base", "")
+    monkeypatch.setattr(settings, "max_tokens_per_task", 0)
+    requests = 0
+    sleeps = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        if requests <= 2:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "0"},
+                json={"error": {"message": "rate limited"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "gpt-4o-mini",
+                "choices": [{"message": {"content": "recovered"}}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            },
+        )
+
+    gateway = LLMGatewayClient(transport=httpx.MockTransport(handler))
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("app.services.llm_gateway.asyncio.sleep", fake_sleep)
+
+    result = await gateway.chat_completion(
+        db,
+        project_id=project.id,
+        task_id=task.id,
+        execution_id=None,
+        model_alias="gpt-4o-mini",
+        fallback_alias=None,
+        messages=[{"role": "user", "content": "work"}],
+        role="dev",
+    )
+
+    assert result["content"] == "recovered"
+    assert requests == 3
+    assert sleeps == [0.0, 0.0]
+
+
+async def test_missing_fallback_credentials_are_skipped_cleanly(usage_db, monkeypatch):
+    db, project, task = usage_db
+    settings = get_settings()
+    monkeypatch.setattr(settings, "litellm_url", "")
+    monkeypatch.setattr(settings, "ninerouter_api_base", "https://missing.example/v1")
+    monkeypatch.setattr(settings, "ninerouter_api_key", "")
+    monkeypatch.setattr(settings, "groq_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "max_tokens_per_task", 0)
+
+    gateway = LLMGatewayClient(
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(500, text="must not be called")
+        )
+    )
+
+    with pytest.raises(LLMGatewayError) as exc_info:
+        await gateway.chat_completion(
+            db,
+            project_id=project.id,
+            task_id=task.id,
+            execution_id=None,
+            model_alias="ba-qwen",
+            fallback_alias="dev-gpt-120b",
+            messages=[{"role": "user", "content": "work"}],
+            role="dev",
+        )
+
+    message = str(exc_info.value)
+    assert "No configured LLM provider" in message
+    assert "OpenAI" not in message
+    assert "No active credentials" not in message
+
+
+def test_http_429_retry_delay_is_capped_at_15_seconds():
+    first = httpx.Response(429, headers={"Retry-After": "1"})
+    capped = httpx.Response(429, headers={"Retry-After": "100"})
+
+    assert LLMGatewayClient._rate_limit_delay(first, 0) == 1.0
+    assert LLMGatewayClient._rate_limit_delay(capped, 2) == 15.0

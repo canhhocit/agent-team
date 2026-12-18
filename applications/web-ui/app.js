@@ -1253,7 +1253,26 @@ async function saveEnvConfig() {
 /* ---------------- Bootstrap & Events ---------------- */
 async function refreshAll() {
   await loadProjects();
-  await Promise.all([loadTasks(), loadEpics(), loadApprovals(), loadMetrics(), loadWorkspaceFiles(), loadAgentsAndModels(), loadLogs(), loadEnvConfig(), loadCapabilities(), loadPromptTemplates(), loadRuntimeSettings().catch((error) => { $("runtimeSettingsStatus").textContent = error.message; })]);
+  await Promise.all([
+    loadTasks(),
+    loadEpics().catch((error) => {
+      const epicList = $("epicList");
+      if (epicList) {
+        epicList.innerHTML = `<div class="empty-state">${escapeHtml(error.message)}</div>`;
+      }
+    }),
+    loadApprovals(),
+    loadMetrics(),
+    loadWorkspaceFiles(),
+    loadAgentsAndModels(),
+    loadLogs(),
+    loadEnvConfig(),
+    loadCapabilities(),
+    loadPromptTemplates(),
+    loadRuntimeSettings().catch((error) => {
+      $("runtimeSettingsStatus").textContent = error.message;
+    }),
+  ]);
 }
 
 function bindEvents() {
