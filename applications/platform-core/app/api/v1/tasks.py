@@ -271,13 +271,36 @@ async def get_task_pr_summary(task_id: uuid.UUID, db: AsyncSession = Depends(get
     if len(srs) > 4000:
         srs = srs[:4000] + "\n\n...(truncated)"
     api_contract = task.api_contract_json or {}
-    contract_text = (
-        "```json\n"
-        + json.dumps(api_contract, ensure_ascii=False, indent=2)[:5000]
-        + "\n```"
-        if api_contract
-        else "Không tạo API contract cho task này."
-    )
+    if api_contract:
+        full_contract_text = json.dumps(api_contract, ensure_ascii=False, indent=2)
+        if len(full_contract_text) <= 5000:
+            contract_text = f"```json\n{full_contract_text}\n```"
+        else:
+            endpoints = api_contract.get("endpoints")
+            kept = []
+            omitted = 0
+            if isinstance(endpoints, list):
+                for index, endpoint in enumerate(endpoints):
+                    candidate = {"endpoints": [*kept, endpoint]}
+                    candidate_text = json.dumps(candidate, ensure_ascii=False, indent=2)
+                    if len(candidate_text) <= 5000:
+                        kept.append(endpoint)
+                    else:
+                        omitted = len(endpoints) - index
+                        break
+                if omitted == 0:
+                    omitted = len(endpoints) - len(kept)
+            else:
+                kept_contract = {}
+                omitted = 1
+            contract_text = (
+                "```json\n"
+                + json.dumps({"endpoints": kept}, ensure_ascii=False, indent=2)
+                + "\n```\n"
+                + f"... (truncated, {omitted} more endpoints)"
+            )
+    else:
+        contract_text = "Không tạo API contract cho task này."
     qa = (task.qa_summary or "Chưa có bằng chứng QA.").strip()[:1800]
     browser = task.browser_qa_json or {}
     browser_summary = browser.get("summary", "Không chạy")

@@ -228,19 +228,24 @@ class BrowserQARunner:
                 part.replace("{host}", host).replace("{port}", str(port))
                 for part in command
             ]
-            for flag, value in (("--host", host), ("--port", str(port))):
-                if flag in command:
-                    index = command.index(flag)
-                    if index + 1 >= len(command):
-                        raise ValueError(f"{flag} needs a value in BROWSER_QA_START_CMD.")
-                    command[index + 1] = value
-                elif not any(flag + "=" in part for part in command):
-                    command.extend((flag, value))
-            for index, part in enumerate(command):
-                if part.startswith("--host="):
-                    command[index] = f"--host={host}"
-                elif part.startswith("--port="):
-                    command[index] = f"--port={port}"
+            is_uvicorn = any(
+                "uvicorn" in part.casefold()
+                for part in command
+            )
+            if is_uvicorn:
+                for flag, value in (("--host", host), ("--port", str(port))):
+                    if flag in command:
+                        index = command.index(flag)
+                        if index + 1 >= len(command):
+                            raise ValueError(f"{flag} needs a value in BROWSER_QA_START_CMD.")
+                        command[index + 1] = value
+                    elif not any(part.startswith(flag + "=") for part in command):
+                        command.extend((flag, value))
+                for index, part in enumerate(command):
+                    if part.startswith("--host="):
+                        command[index] = f"--host={host}"
+                    elif part.startswith("--port="):
+                        command[index] = f"--port={port}"
             return command
 
         candidates = [Path("app/main.py"), Path("main.py")]
@@ -583,7 +588,10 @@ class BrowserQARunner:
                             except Exception as exc:
                                 logger.warning("browser_qa_server_cleanup_failed", error=str(exc))
                         if temporary is not None:
-                            temporary.cleanup()
+                            try:
+                                temporary.cleanup()
+                            except OSError as exc:
+                                logger.warning("browser_qa_temporary_cleanup_failed", error=str(exc))
 
     @staticmethod
     def _unverified(reason: str) -> dict:

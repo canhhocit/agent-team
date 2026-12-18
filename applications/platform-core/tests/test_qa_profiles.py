@@ -106,3 +106,24 @@ def test_qa_environment_excludes_provider_keys(tmp_path, monkeypatch):
     assert set(environment) <= {"PATH", "SYSTEMROOT", "TEMP", "TMP", "PYTHONPATH"}
     assert environment["PYTHONPATH"] == str(source)
     assert "never-forward" not in "\n".join(environment.values())
+
+
+@pytest.mark.asyncio
+async def test_changed_file_timeout_returns_error_instead_of_silent_empty_list(tmp_path, monkeypatch):
+    source = tmp_path / "demo" / "source"
+    (source / "node_modules" / ".bin").mkdir(parents=True)
+    (source / "package.json").write_text(
+        json.dumps({"scripts": {"test": "vitest run"}}),
+        encoding="utf-8",
+    )
+    runner = LocalSubprocessQARunner(Settings(_env_file=None, workspace_root=tmp_path))
+
+    def timeout(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(["git", "status"], timeout=1)
+
+    monkeypatch.setattr(runner, "_changed_paths", timeout)
+
+    result = await runner.execute("demo")
+
+    assert result.status is TestStatus.ERROR
+    assert "Git timed out" in result.summary

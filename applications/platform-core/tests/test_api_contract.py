@@ -5,7 +5,12 @@ import uuid
 import pytest
 from app.core.config import get_settings
 from app.models.tables import Task
-from app.workflow.teams import generate_api_contract, run_dev_team, should_generate_api_contract
+from app.workflow.teams import (
+    _validate_api_contract,
+    generate_api_contract,
+    run_dev_team,
+    should_generate_api_contract,
+)
 
 
 class FakeDB:
@@ -70,6 +75,44 @@ def _state():
         "planned_files": ["app/api.py", "frontend.js"],
         "qa_feedback": "",
     }
+
+
+@pytest.mark.parametrize("method", ["TRACE", "CONNECT", "OPTIONS_EXTRA"])
+def test_api_contract_rejects_unknown_http_methods(method):
+    with pytest.raises(ValueError, match="endpoint fields"):
+        _validate_api_contract(
+            {
+                "endpoints": [
+                    {
+                        "method": method,
+                        "path": "/api/items",
+                        "request_schema": {},
+                        "response_schema": {},
+                        "error_codes": [],
+                        "auth_required": False,
+                    }
+                ]
+            }
+        )
+
+
+@pytest.mark.parametrize("path", ["//api/items", "/api/items with space", "/api/items\r\nbad"])
+def test_api_contract_rejects_invalid_paths(path):
+    with pytest.raises(ValueError, match="endpoint fields"):
+        _validate_api_contract(
+            {
+                "endpoints": [
+                    {
+                        "method": "GET",
+                        "path": path,
+                        "request_schema": {},
+                        "response_schema": {},
+                        "error_codes": [],
+                        "auth_required": False,
+                    }
+                ]
+            }
+        )
 
 
 @pytest.mark.asyncio

@@ -234,6 +234,12 @@ class LocalSubprocessQARunner:
                 environment=environment,
                 deadline=deadline,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise subprocess.TimeoutExpired(
+                exc.cmd,
+                exc.timeout,
+                output="Timed out while listing committed Git changes.",
+            ) from exc
         except FileNotFoundError:
             result = None
         if result is not None and result.returncode == 0:
@@ -245,6 +251,12 @@ class LocalSubprocessQARunner:
                 environment=environment,
                 deadline=deadline,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise subprocess.TimeoutExpired(
+                exc.cmd,
+                exc.timeout,
+                output="Timed out while listing uncommitted Git changes.",
+            ) from exc
         except FileNotFoundError:
             result = None
         if result is not None and result.returncode == 0:
@@ -332,6 +344,7 @@ class LocalSubprocessQARunner:
             commands.append((script, [npm, "run", script]))
 
         build_script = scripts.get("build")
+        build_skipped = False
         build_changed = any(
             Path(path).suffix.casefold()
             in {".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte"}
@@ -347,6 +360,8 @@ class LocalSubprocessQARunner:
                 )
             if deadline - time.monotonic() >= 5:
                 commands.append(("build", [npm, "run", "build"]))
+            else:
+                build_skipped = True
 
         if not commands:
             return TestExecutionResult(
@@ -385,6 +400,13 @@ class LocalSubprocessQARunner:
                     result.returncode,
                 )
             completed.append(name)
+        if build_skipped:
+            return TestExecutionResult(
+                TestStatus.UNVERIFIED,
+                "Node/TS checks completed, but build skipped due to timeout budget.",
+                self._format_logs(*logs),
+                0,
+            )
         return TestExecutionResult(
             TestStatus.PASS,
             f"Node/TS checks passed: {', '.join(completed)}.",
@@ -485,7 +507,10 @@ class LocalSubprocessQARunner:
             with tempfile.TemporaryDirectory(prefix="aiteam-migration-qa-") as directory:
                 temp_root = Path(directory)
                 database_path = (temp_root / "migration-check.db").resolve()
-                database_url = f"sqlite+aiosqlite:///{database_path.as_posix()}"
+                if importlib.util.find_spec("aiosqlite") is not None:
+                    database_url = f"sqlite+aiosqlite:///{database_path.as_posix()}"
+                else:
+                    database_url = f"sqlite:///{database_path.as_posix()}"
                 parser = configparser.ConfigParser(interpolation=None)
                 if not parser.read(ini_path, encoding="utf-8") or not parser.has_section("alembic"):
                     return TestExecutionResult(TestStatus.ERROR, "alembic.ini is invalid.")
@@ -499,8 +524,24 @@ class LocalSubprocessQARunner:
                         TestStatus.UNVERIFIED,
                         "Alembic script_location resolves outside the project source.",
                     )
-                parser.set("alembic", "script_location", script_location)
-                parser.set("alembic", "sqlalchemy.url", database_url)
+                escaped_script_location = script_location.replace("%", "%%")
+                parser.set("alembic", "script_location", escaped_script_location)
+                if parser.has_option("alembic", "version_locations"):
+                    version_locations = parser.get("alembic", "version_locations")
+                    version_locations = version_locations.replace(
+                        "%(here)s",
+                        str(source.resolve()),
+                    )
+                    parser.set(
+                        "alembic",
+                        "version_locations",
+                        version_locations.replace("%", "%%"),
+                    )
+                parser.set(
+                    "alembic",
+                    "sqlalchemy.url",
+                    database_url.replace("%", "%%"),
+                )
                 temp_ini = temp_root / "alembic.ini"
                 with temp_ini.open("w", encoding="utf-8") as file:
                     parser.write(file)
@@ -564,6 +605,11 @@ class LocalSubprocessQARunner:
             if (source / "node_modules").is_dir() or (source / "alembic.ini").is_file():
                 try:
                     changed_paths = self._changed_paths(source, environment, deadline)
+                except subprocess.TimeoutExpired as exc:
+                    return TestExecutionResult(
+                        TestStatus.ERROR,
+                        f"Could not determine changed files because Git timed out: {str(exc)[:300]}",
+                    )
                 except (OSError, subprocess.TimeoutExpired, ValueError):
                     changed_paths = []
             results["node_ts"] = self._run_node_profile(
@@ -575,6 +621,11 @@ class LocalSubprocessQARunner:
         if (source / "alembic.ini").is_file() and not changed_paths:
             try:
                 changed_paths = self._changed_paths(source, environment, deadline)
+            except subprocess.TimeoutExpired as exc:
+                return TestExecutionResult(
+                    TestStatus.ERROR,
+                    f"Could not determine changed files because Git timed out: {str(exc)[:300]}",
+                )
             except (OSError, subprocess.TimeoutExpired, ValueError):
                 changed_paths = []
         migration_touched = any(

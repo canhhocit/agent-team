@@ -191,12 +191,13 @@ class MCPClient:
         try:
             await asyncio.wait_for(process.wait(), timeout=1)
         except TimeoutError:
-            pass
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        await process.wait()
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await process.wait()
+            return
+        return
 
     async def _start_stdio(self) -> None:
         command = self.config.get("command")

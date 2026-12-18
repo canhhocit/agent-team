@@ -83,6 +83,22 @@ def _runner(tmp_path, *, base_url="", startup_timeout=3):
     )
 
 
+def test_server_command_preserves_non_uvicorn_commands(tmp_path):
+    runner = BrowserQARunner(
+        Settings(
+            _env_file=None,
+            workspace_root=tmp_path,
+            browser_qa_start_cmd="python -m http.server --directory {host}",
+        )
+    )
+    command = runner._server_command(tmp_path, "127.0.0.1", 8123)
+    assert command == ["python", "-m", "http.server", "--directory", "127.0.0.1"]
+
+    runner.settings.browser_qa_start_cmd = "npm run dev -- --host=custom"
+    command = runner._server_command(tmp_path, "127.0.0.1", 8123)
+    assert command == ["npm", "run", "dev", "--", "--host=custom"]
+
+
 @pytest.mark.asyncio
 async def test_ephemeral_server_binds_loopback_checks_health_then_runs_browser_and_cleans(
     tmp_path,

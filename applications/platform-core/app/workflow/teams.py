@@ -150,6 +150,7 @@ def _validate_api_contract(value: dict) -> dict:
     if not isinstance(endpoints, list) or len(endpoints) > 40:
         raise ValueError("API contract must contain an endpoints array with at most 40 entries.")
     normalized = []
+    allowed_methods = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
     for endpoint in endpoints:
         if not isinstance(endpoint, dict):
             raise ValueError("Each API contract endpoint must be an object.")
@@ -160,9 +161,13 @@ def _validate_api_contract(value: dict) -> dict:
         error_codes = endpoint.get("error_codes", [])
         if (
             not isinstance(method, str)
-            or not re.fullmatch(r"[A-Za-z]{3,10}", method)
+            or method.upper() not in allowed_methods
             or not isinstance(path, str)
             or not path.startswith("/")
+            or path.startswith("//")
+            or any(character.isspace() for character in path)
+            or "\r" in path
+            or "\n" in path
             or len(path) > 300
             or not isinstance(request_schema, dict)
             or not isinstance(response_schema, dict)

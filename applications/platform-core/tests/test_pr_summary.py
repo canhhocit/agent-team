@@ -172,3 +172,47 @@ async def test_plan_completed_pr_summary_without_git_diff(summary_client, monkey
     )
     assert no_history_response.status_code == 200
     assert "Không có diff file đã commit" in no_history_response.json()["markdown"]
+
+
+async def test_pr_summary_truncates_api_contract_as_valid_json(summary_client):
+    client, factory, _root = summary_client
+    task_id = uuid.uuid4()
+    async with factory() as db:
+        project = Project(
+            id=uuid.uuid4(),
+            code="contract-summary-project",
+            name="Contract summary",
+            workspace_path=".",
+        )
+        task = Task(
+            id=task_id,
+            project_id=project.id,
+            title="Large API contract",
+            description="Exercise contract truncation.",
+            status="COMPLETED",
+            api_contract_json={
+                "endpoints": [
+                    {
+                        "method": "POST",
+                        "path": f"/api/items/{index}",
+                        "request_schema": {"payload": "x" * 100},
+                        "response_schema": {"id": "integer"},
+                        "error_codes": ["400"],
+                        "auth_required": False,
+                    }
+                    for index in range(80)
+                ]
+            },
+        )
+        db.add_all([project, task])
+        await db.commit()
+
+    response = await client.get(f"/api/v1/tasks/{task_id}/pr-summary")
+    assert response.status_code == 200
+    markdown = response.json()["markdown"]
+    assert "```json" in markdown
+    assert "... (truncated," in markdown
+    contract_section = markdown.split("```json\n", 1)[1].split("\n```", 1)[0]
+    import json
+    parsed = json.loads(contract_section)
+    assert isinstance(parsed["endpoints"], list)
