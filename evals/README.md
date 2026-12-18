@@ -23,3 +23,7 @@ python evals/run_eval.py --all --node-modules C:\aiteam-eval-node-modules\node_m
 The runner links that directory into each temporary Node fixture (a Windows junction where available). Do not copy `node_modules` into this repository. Missing Node dependencies leave the Node profile `UNVERIFIED`; dependencies are never downloaded by the runner.
 
 `PASS` tasks are judged from observed QA status, not model self-report. Clarification and plan-only cases are compared against their expected workflow statuses. `first_pass_rate` is the share of tasks matching all expectations with zero repair retries.
+
+## Shared run snapshot
+
+[`reports/baseline-groq-gpt-oss-2026-12-18.json`](reports/baseline-groq-gpt-oss-2026-12-18.json) is a sanitized, committed snapshot of one diagnostic run. It is not a stable capability baseline: most tasks stopped during BA clarification and the final task hit a provider rate limit. The SQLite results database remains local and ignored; commit JSON snapshots when results need to be shared.

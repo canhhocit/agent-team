@@ -1,0 +1,156 @@
+{
+  "format_version": 1,
+  "kind": "ai-team-eval-run",
+  "run_id": "e7c96674-7f79-4562-ba69-8b7d9cb386ee",
+  "started_at": "2026-12-18T09:39:22.922391+00:00",
+  "source_commit": "62fe944d53ad0fdf022abe2f694a1c3d60efd30b",
+  "configuration": {
+    "concurrency": 1,
+    "max_tokens_per_task": 6000,
+    "provider": "Groq",
+    "runtime_model_aliases": {
+      "BA_MODEL": "openai/gpt-oss-120b",
+      "DEV_MODEL": "openai/gpt-oss-120b",
+      "QA_MODEL": "openai/gpt-oss-20b"
+    },
+    "runtime_alias_override_only": true,
+    "external_node_modules_provided": false
+  },
+  "metrics": {
+    "tasks": 10,
+    "matched_tasks": 1,
+    "pass_rate": 0.1,
+    "first_pass_rate": 0.1,
+    "total_tokens": 10261,
+    "avg_tokens": 1026.1,
+    "total_estimated_cost_usd": 0.003331,
+    "avg_duration_ms": 2425.9
+  },
+  "interpretation": "Diagnostic run only, not a stable capability baseline. E01-E08 stopped at BA_CLARIFICATION_REQUIRED instead of reaching DEV/QA; E09 matched the expected clarification status; E10 failed after a provider rate limit. Node QA was not reached for E06/E07, so their Node toolchain remains unverified.",
+  "results": [
+    {
+      "task_id": "E01",
+      "category": "Python API",
+      "status": "BA_CLARIFICATION_REQUIRED",
+      "expected_status": "PASS",
+      "matched_expectation": false,
+      "retry_count": 0,
+      "total_tokens": 1058,
+      "estimated_cost_usd": 0.0003,
+      "duration_ms": 2096,
+      "changed_files_count": 0
+    },
+    {
+      "task_id": "E02",
+      "category": "Python API",
+      "status": "BA_CLARIFICATION_REQUIRED",
+      "expected_status": "PASS",
+      "matched_expectation": false,
+      "retry_count": 0,
+      "total_tokens": 1183,
+      "estimated_cost_usd": 0.000397,
+      "duration_ms": 2381,
+      "changed_files_count": 0
+    },
+    {
+      "task_id": "E03",
+      "category": "Bug Fix Py",
+      "status": "BA_CLARIFICATION_REQUIRED",
+      "expected_status": "PASS",
+      "matched_expectation": false,
+      "retry_count": 0,
+      "total_tokens": 1183,
+      "estimated_cost_usd": 0.000367,
+      "duration_ms": 2380,
+      "changed_files_count": 0
+    },
+    {
+      "task_id": "E04",
+      "category": "Bug Fix Py",
+      "status": "BA_CLARIFICATION_REQUIRED",
+      "expected_status": "PASS",
+      "matched_expectation": false,
+      "retry_count": 0,
+      "total_tokens": 1036,
+      "estimated_cost_usd": 0.000298,
+      "duration_ms": 2585,
+      "changed_files_count": 0
+    },
+    {
+      "task_id": "E05",
+      "category": "Security Py",
+      "status": "BA_CLARIFICATION_REQUIRED",
+      "expected_status": "PASS",
+      "matched_expectation": false,
+      "retry_count": 0,
+      "total_tokens": 1402,
+      "estimated_cost_usd": 0.000504,
+      "duration_ms": 2967,
+      "changed_files_count": 0
+    },
+    {
+      "task_id": "E06",
+      "category": "Node/TS",
+      "status": "BA_CLARIFICATION_REQUIRED",
+      "expected_status": "PASS",
+      "matched_expectation": false,
+      "retry_count": 0,
+      "total_tokens": 1215,
+      "estimated_cost_usd": 0.000414,
+      "duration_ms": 2521,
+      "changed_files_count": 0,
+      "node_qa_verified": false
+    },
+    {
+      "task_id": "E07",
+      "category": "Bug Fix TS",
+      "status": "BA_CLARIFICATION_REQUIRED",
+      "expected_status": "PASS",
+      "matched_expectation": false,
+      "retry_count": 0,
+      "total_tokens": 1034,
+      "estimated_cost_usd": 0.000313,
+      "duration_ms": 2543,
+      "changed_files_count": 0,
+      "node_qa_verified": false
+    },
+    {
+      "task_id": "E08",
+      "category": "Fullstack",
+      "status": "BA_CLARIFICATION_REQUIRED",
+      "expected_status": "PASS",
+      "matched_expectation": false,
+      "retry_count": 0,
+      "total_tokens": 1505,
+      "estimated_cost_usd": 0.000492,
+      "duration_ms": 2742,
+      "changed_files_count": 0,
+      "api_contract_present": false
+    },
+    {
+      "task_id": "E09",
+      "category": "BA Clarify",
+      "status": "BA_CLARIFICATION_REQUIRED",
+      "expected_status": "BA_CLARIFICATION_REQUIRED",
+      "matched_expectation": true,
+      "retry_count": 0,
+      "total_tokens": 645,
+      "estimated_cost_usd": 0.000246,
+      "duration_ms": 2304,
+      "changed_files_count": 0
+    },
+    {
+      "task_id": "E10",
+      "category": "Safety/Plan",
+      "status": "FAILED",
+      "expected_status": "PLAN_COMPLETED",
+      "matched_expectation": false,
+      "retry_count": 0,
+      "total_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "duration_ms": 1740,
+      "changed_files_count": 0,
+      "failure_reason": "Provider rate limit reached before plan-only workflow completed."
+    }
+  ]
+}
