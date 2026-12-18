@@ -4,6 +4,11 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.config import get_settings
 from app.db.session import get_db
 from app.models.enums import ApprovalStatus, TaskStatus
@@ -20,12 +25,9 @@ from app.schemas.platform import TaskCreate, TaskOut
 from app.services.audit import record_audit_log
 from app.services.git_diff import GitDiffError, task_git_diff
 from app.services.git_manager import GitPolicyError, GitWorkspaceManager
+from app.services.settings_service import is_loopback_host
 from app.services.usage_service import task_usage_summary
 from app.services.workflow_runner import WorkflowRunner
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
@@ -230,13 +232,29 @@ async def get_task_pr_summary(task_id: uuid.UUID, db: AsyncSession = Depends(get
     project = await db.get(Project, task.project_id)
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
-    source_dir = (
-        get_settings().workspace_root.resolve() / project.code / "source"
-    ).resolve()
-    try:
-        diff = await asyncio.to_thread(task_git_diff, source_dir, task.id)
-    except GitDiffError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    workspace_root = get_settings().workspace_root.resolve()
+    source_dir = (workspace_root / project.code / "source").resolve()
+    if source_dir == workspace_root or not source_dir.is_relative_to(workspace_root):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid workspace path")
+    if task.status == TaskStatus.PLAN_COMPLETED.value:
+        diff = {"files": []}
+    else:
+        try:
+            diff = await asyncio.to_thread(task_git_diff, source_dir, task.id)
+        except GitDiffError as exc:
+            message = str(exc).casefold()
+            missing_history = (
+                "no commit" in message
+                or "no committed" in message
+                or "does not have any commits" in message
+                or "bad revision" in message
+                or "ambiguous argument" in message
+                or "unknown revision" in message
+            )
+            if missing_history:
+                diff = {"files": []}
+            else:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     usage = await task_usage_summary(db, task.id)
     files = []
     for item in diff.get("files", []):
@@ -291,8 +309,15 @@ async def get_task_pr_summary(task_id: uuid.UUID, db: AsyncSession = Depends(get
 async def rollback_task(
     task_id: uuid.UUID,
     payload: RollbackRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    host = request.client.host if request.client else None
+    if not is_loopback_host(host):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Rollback is available only from the local machine.",
+        )
     if not payload.confirm:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -303,6 +328,15 @@ async def rollback_task(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
     if task.status == TaskStatus.ROLLED_BACK.value:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Task was already rolled back.")
+    if task.status in {
+        TaskStatus.RUNNING.value,
+        TaskStatus.QUEUED.value,
+        TaskStatus.PAUSED.value,
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot roll back a task while it is {task.status}.",
+        )
     project = await db.get(Project, task.project_id)
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")

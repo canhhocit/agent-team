@@ -12,6 +12,7 @@ from app.db.session import get_db
 from app.main import app
 from app.models.tables import AppSetting, Capability
 from app.services.settings_service import SettingsService
+from app.services.workflow_runner import WorkflowRunner
 
 
 @pytest.fixture
@@ -111,3 +112,48 @@ async def test_test_llm_reports_mocked_result_and_uses_configured_model(settings
     assert captured["model_alias"] == "custom-qa-model"
     assert captured["max_tokens"] == 16
     assert "api_key" not in response.text.casefold()
+
+
+@pytest.mark.parametrize("value", [True, False])
+async def test_numeric_settings_reject_boolean_values(settings_client, value):
+    client, _factory = settings_client
+    response = await client.put(
+        "/api/v1/settings",
+        json={"limits": {"MAX_TOKENS_PER_TASK": value}},
+    )
+    assert response.status_code == 422
+    assert "must be an integer" in response.json()["detail"]
+
+
+def test_apply_runtime_is_safe_without_running_event_loop(monkeypatch):
+    class RunnerStub:
+        async def notify_concurrency_change(self):
+            return None
+
+    monkeypatch.setattr(WorkflowRunner, "_instance", RunnerStub())
+    settings = get_settings()
+    monkeypatch.setattr(settings, "max_concurrent_tasks", settings.max_concurrent_tasks)
+    SettingsService.apply_runtime({"MAX_CONCURRENT_TASKS": ("3", False)})
+
+
+async def test_test_llm_uses_config_fallback_and_sanitizes_unexpected_errors(
+    settings_client, monkeypatch
+):
+    client, _factory = settings_client
+    captured = {}
+
+    async def empty_qa_model(_db):
+        return {"models": {"QA_MODEL": ""}}
+
+    class FakeGateway:
+        async def chat_completion(self, _db, **kwargs):
+            captured.update(kwargs)
+            raise RuntimeError("provider internal detail")
+
+    monkeypatch.setattr(settings_api.settings_service, "get", empty_qa_model)
+    monkeypatch.setattr(settings_api, "LLMGatewayClient", FakeGateway)
+    response = await client.post("/api/v1/settings/test-llm")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ERROR"
+    assert "provider internal detail" not in response.text
+    assert captured["model_alias"] == get_settings().qa_model

@@ -104,6 +104,66 @@ async def test_catalog_preview_is_two_step_and_mcp_test_closes_in_finally(
     assert preview_token
 
 
+async def test_mcp_test_reports_status_when_required_env_is_missing(catalog_client):
+    client, factory = catalog_client
+    async with factory() as db:
+        capability = Capability(
+            id=uuid.uuid4(),
+            slug="missing-env-mcp",
+            name="Missing Env MCP",
+            kind="mcp",
+            source_url="stdio://missing-env",
+            description="Needs one local variable",
+            config_json={
+                "transport": "stdio",
+                "command": "python",
+                "env_keys": ["AI_TEAM_TEST_MISSING_ENV_92817"],
+            },
+            default_roles_json=["dev"],
+            trust_level="read_only",
+        )
+        db.add(capability)
+        await db.commit()
+        capability_id = capability.id
+
+    response = await client.post(f"/api/v1/capabilities/{capability_id}/test")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ERROR"
+    assert response.json()["missing_env_keys"] == ["AI_TEAM_TEST_MISSING_ENV_92817"]
+
+
+async def test_mcp_test_rejects_non_loopback_before_spawning(catalog_client, monkeypatch):
+    _, factory = catalog_client
+    async with factory() as db:
+        capability = Capability(
+            id=uuid.uuid4(),
+            slug="remote-test-mcp",
+            name="Remote Test MCP",
+            kind="mcp",
+            source_url="stdio://remote-test",
+            description="Must only run locally",
+            config_json={"transport": "stdio", "command": "python", "env_keys": []},
+            default_roles_json=["dev"],
+            trust_level="read_only",
+        )
+        db.add(capability)
+        await db.commit()
+        capability_id = capability.id
+
+    def forbidden_client(*_args, **_kwargs):
+        raise AssertionError("MCP process must not start for a non-loopback client.")
+
+    monkeypatch.setattr(capabilities_api, "MCPClient", forbidden_client)
+    remote = AsyncClient(
+        transport=ASGITransport(app=app, client=("192.0.2.10", 12345)),
+        base_url="http://127.0.0.1",
+        headers={"X-Internal-Token": get_settings().internal_api_token},
+    )
+    async with remote:
+        response = await remote.post(f"/api/v1/capabilities/{capability_id}/test")
+    assert response.status_code == 403
+
+
 async def test_test_llm_uses_short_ping_and_returns_no_secret(catalog_client, monkeypatch):
     client, _ = catalog_client
     captured = {}

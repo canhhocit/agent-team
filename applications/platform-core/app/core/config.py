@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     max_concurrent_llm_requests: int = Field(default=1, ge=1, le=10)
     max_concurrent_tasks: int = Field(default=2, ge=1, le=4)
     max_tokens_per_task: int = Field(default=0, ge=0)
+    qa_model: str = "test-gpt-20b"
 
     local_event_queue_maxsize: int = Field(default=100, ge=1, le=10000)
     cleanup_enabled: bool = True

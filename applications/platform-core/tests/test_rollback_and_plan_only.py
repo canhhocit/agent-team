@@ -2,6 +2,7 @@ import json
 import subprocess
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -12,7 +13,19 @@ from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
 from app.models.tables import Project, Task
+from app.workflow import teams as teams_module
 from app.workflow.graph import build_sdlc_graph
+
+
+def test_planned_files_reject_absolute_paths():
+    planned = teams_module._extract_planned_files(
+        "- `src/app.py`\n"
+        "- `/etc/secrets.py`\n"
+        "- `\\Windows\\system.py`\n"
+        "- `C:/private/config.py`\n"
+        "- `D:\\private\\config.py`\n"
+    )
+    assert planned == ["src/app.py"]
 
 
 @pytest.fixture
@@ -107,6 +120,50 @@ async def test_rollback_reverts_only_local_task_commit_with_confirmation(rollbac
     assert _git(source, "remote", "-v") == ""
 
 
+@pytest.mark.parametrize("task_status", ["RUNNING", "QUEUED", "PAUSED"])
+async def test_rollback_rejects_active_or_paused_tasks(rollback_client, task_status):
+    client, factory, root = rollback_client
+    async with factory() as db:
+        project = Project(
+            id=uuid.uuid4(),
+            code=f"rollback-{task_status.lower()}",
+            name="Rollback status",
+            workspace_path=str(root / task_status.lower()),
+        )
+        task = Task(
+            id=uuid.uuid4(),
+            project_id=project.id,
+            title="Ineligible rollback",
+            description="Must not roll back an active task",
+            status=task_status,
+        )
+        db.add_all([project, task])
+        await db.commit()
+        task_id = task.id
+
+    response = await client.post(
+        f"/api/v1/tasks/{task_id}/rollback",
+        json={"confirm": True},
+    )
+    assert response.status_code == 409
+    assert task_status in response.json()["detail"]
+
+
+async def test_rollback_rejects_non_loopback_client(rollback_client):
+    _client, _factory, _root = rollback_client
+    remote = AsyncClient(
+        transport=ASGITransport(app=app, client=("192.0.2.10", 12345)),
+        base_url="http://127.0.0.1",
+        headers={"X-Internal-Token": get_settings().internal_api_token},
+    )
+    async with remote:
+        response = await remote.post(
+            f"/api/v1/tasks/{uuid.uuid4()}/rollback",
+            json={"confirm": True},
+        )
+    assert response.status_code == 403
+
+
 async def test_plan_only_finishes_after_ba_without_writing_workspace_files(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     monkeypatch.setattr(get_settings(), "workspace_root", workspace)
@@ -175,3 +232,61 @@ async def test_plan_only_finishes_after_ba_without_writing_workspace_files(tmp_p
     assert "dev_frontend" not in runtime.called_agents
     assert list(source.rglob("*")) == []
     await engine.dispose()
+
+
+async def test_dev_retry_preserves_original_base_commit(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    source = workspace / "retry-project" / "source"
+    source.mkdir(parents=True)
+    monkeypatch.setattr(teams_module, "ensure_project_workspace", lambda _code: source.parent)
+    monkeypatch.setattr(teams_module, "build_repo_context", lambda *_args: "repo context")
+
+    class FakeGitManager:
+        head_call = 0
+
+        def __init__(self, _source_dir):
+            pass
+
+        def ensure_repo_and_branch(self, branch):
+            return branch
+
+        def head_commit(self):
+            type(self).head_call += 1
+            return f"head-{type(self).head_call}"
+
+        def _run(self, _args):
+            return b""
+
+    monkeypatch.setattr(teams_module, "GitWorkspaceManager", FakeGitManager)
+    task = SimpleNamespace(base_commit_sha=None)
+
+    class FakeDB:
+        async def get(self, _model, _task_id):
+            return task
+
+        async def commit(self):
+            return None
+
+    class FakeRuntime:
+        async def require_permission(self, *_args, **_kwargs):
+            return None
+
+        async def run_agent(self, *_args, **_kwargs):
+            return {
+                "content": "```html\n<!doctype html><html><body>retry</body></html>\n```"
+            }
+
+    state = {
+        "project_id": str(uuid.uuid4()),
+        "project_code": "retry-project",
+        "task_id": str(uuid.uuid4()),
+        "workflow_run_id": str(uuid.uuid4()),
+        "complexity": "SMALL",
+        "goal": "Update the page",
+    }
+    db = FakeDB()
+    runtime = FakeRuntime()
+    await teams_module.run_dev_team(state, runtime, db)
+    assert task.base_commit_sha == "head-1"
+    await teams_module.run_dev_team(state, runtime, db)
+    assert task.base_commit_sha == "head-1"

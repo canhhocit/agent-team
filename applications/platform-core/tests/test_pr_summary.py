@@ -6,11 +6,13 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.api.v1 import tasks as tasks_api
 from app.core.config import get_settings
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
 from app.models.tables import Project, Task, UsageLog
+from app.services.git_diff import GitDiffError
 
 
 @pytest.fixture
@@ -117,3 +119,56 @@ async def test_pr_summary_includes_spec_diff_qa_and_usage(summary_client):
         "$0.000125",
     ):
         assert text in markdown
+
+
+async def test_plan_completed_pr_summary_without_git_diff(summary_client, monkeypatch):
+    client, factory, root = summary_client
+    task_id = uuid.uuid4()
+    no_history_task_id = uuid.uuid4()
+    async with factory() as db:
+        project = Project(
+            id=uuid.uuid4(),
+            code="plan-summary-project",
+            name="Plan summary",
+            workspace_path=str(root / "plan-summary-project"),
+        )
+        no_history_project = Project(
+            id=uuid.uuid4(),
+            code="no-history-summary-project",
+            name="No history summary",
+            workspace_path=str(root / "no-history-summary-project"),
+        )
+        task = Task(
+            id=task_id,
+            project_id=project.id,
+            title="Plan only task",
+            description="Prepare a plan without committing changes.",
+            status="PLAN_COMPLETED",
+            plan_only=True,
+            srs_document="# SRS\nPlan to update one endpoint.",
+        )
+        no_history_task = Task(
+            id=no_history_task_id,
+            project_id=no_history_project.id,
+            title="No history task",
+            description="No task commit exists.",
+            status="COMPLETED",
+        )
+        db.add_all([project, no_history_project, task, no_history_task])
+        await db.commit()
+
+    def fail_if_diff_requested(*_args):
+        raise GitDiffError("fatal: ambiguous argument HEAD^: unknown revision")
+
+    monkeypatch.setattr(tasks_api, "task_git_diff", fail_if_diff_requested)
+    response = await client.get(f"/api/v1/tasks/{task_id}/pr-summary")
+    assert response.status_code == 200
+    markdown = response.json()["markdown"]
+    assert "PLAN_COMPLETED" in markdown
+    assert "Không có diff file đã commit" in markdown
+
+    no_history_response = await client.get(
+        f"/api/v1/tasks/{no_history_task_id}/pr-summary"
+    )
+    assert no_history_response.status_code == 200
+    assert "Không có diff file đã commit" in no_history_response.json()["markdown"]

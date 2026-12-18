@@ -3,6 +3,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import structlog
+from fastapi import Depends, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import inspect, text
+
 from app.api.v1 import (
     agents,
     approvals,
@@ -24,11 +30,6 @@ from app.db.base import Base
 from app.db.session import engine
 from app.services.cleanup_service import CleanupService
 from app.services.workflow_runner import WorkflowRunner
-from fastapi import Depends, FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-from sqlalchemy import inspect, text
 
 logger = structlog.get_logger(__name__)
 
@@ -69,7 +70,7 @@ async def lifespan(app: FastAPI):
                         text("ALTER TABLE tasks ADD COLUMN failure_reason TEXT")
                     )
                 task_migrations = {
-                    "plan_only": "BOOLEAN NOT NULL DEFAULT 0",
+                    "plan_only": "BOOLEAN NOT NULL DEFAULT FALSE",
                     "base_commit_sha": "VARCHAR(64)",
                     "srs_document": "TEXT",
                     "planned_files_json": "JSON NOT NULL DEFAULT '[]'",

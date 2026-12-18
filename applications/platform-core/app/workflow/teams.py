@@ -4,6 +4,8 @@ import re
 import uuid
 from pathlib import Path
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.models.enums import PermissionTier
 from app.models.tables import Task
 from app.services.agent_runtime import AgentRuntime
@@ -19,7 +21,6 @@ from app.services.patch_service import (
 from app.services.repo_context import build_repo_context
 from app.services.workspace import ensure_project_workspace
 from app.workflow.state import SDLCState
-from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def analyze_ba_clarifications(
@@ -132,8 +133,12 @@ def _extract_planned_files(srs: str) -> list[str]:
     for line in srs.splitlines():
         match = re.match(r"\s*[-*]\s*`?([A-Za-z0-9_./\\-]+\.[A-Za-z0-9_]+)`?\s*$", line)
         if match:
-            path = match.group(1).replace("\\", "/")
-            if ".." not in Path(path).parts and path not in files:
+            raw_path = match.group(1)
+            path = raw_path.replace("\\", "/")
+            is_absolute = raw_path.startswith(("/", "\\")) or re.match(
+                r"^[A-Za-z]:[\\/]", raw_path
+            )
+            if not is_absolute and ".." not in Path(path).parts and path not in files:
                 files.append(path)
     return files[:100]
 
@@ -458,7 +463,10 @@ async def run_dev_team(
     base_commit_sha = git_mgr.head_commit()
     task = await db.get(Task, tid)
     if task is not None:
-        task.base_commit_sha = base_commit_sha
+        if not task.base_commit_sha:
+            task.base_commit_sha = base_commit_sha
+        else:
+            base_commit_sha = task.base_commit_sha
         await db.commit()
     repo_context = await asyncio.to_thread(build_repo_context, source_dir, state["goal"])
     repo_context_section = (

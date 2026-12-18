@@ -104,6 +104,8 @@ class SettingsService:
                     raise ValueError("BROWSER_QA_CHANNEL must be chrome or msedge.")
                 values[name] = (str(value), False)
             else:
+                if isinstance(value, bool):
+                    raise ValueError(f"{name} must be an integer.")
                 try:
                     number = int(value)
                 except (TypeError, ValueError) as exc:
@@ -199,7 +201,11 @@ class SettingsService:
             if runner is not None and "MAX_CONCURRENT_TASKS" in values:
                 import asyncio
 
-                asyncio.create_task(runner.notify_concurrency_change())
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+                loop.create_task(runner.notify_concurrency_change())
         except ImportError:
             pass
 

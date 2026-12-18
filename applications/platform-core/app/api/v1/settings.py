@@ -4,6 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings as get_runtime_settings
 from app.db.session import get_db
 from app.services.llm_gateway import LLMGatewayClient, LLMGatewayError
 from app.services.settings_service import SettingsService, is_loopback_host
@@ -52,7 +53,7 @@ async def test_llm_connection(
     started = time.perf_counter()
     try:
         config = await settings_service.get(db)
-        model = config["models"]["QA_MODEL"] or "test-gpt-20b"
+        model = config["models"]["QA_MODEL"] or get_runtime_settings().qa_model
         await LLMGatewayClient().chat_completion(
             db,
             project_id=None,
@@ -70,5 +71,12 @@ async def test_llm_connection(
             "ok": False,
             "status": "ERROR",
             "reason": "LLM connection failed. Check the provider, model, and API key in local settings.",
+            "latency_ms": int((time.perf_counter() - started) * 1000),
+        }
+    except Exception:
+        return {
+            "ok": False,
+            "status": "ERROR",
+            "reason": "LLM test failed unexpectedly. Check the local server configuration and logs.",
             "latency_ms": int((time.perf_counter() - started) * 1000),
         }

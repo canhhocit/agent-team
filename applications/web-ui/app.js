@@ -36,6 +36,23 @@ function toast(msg, isError = false) {
   setTimeout(() => el.remove(), 3800);
 }
 
+function copyTextFallback(text) {
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  let copied = false;
+  try {
+    textarea.select();
+    copied = document.execCommand("copy");
+  } finally {
+    textarea.remove();
+  }
+  if (!copied) throw new Error("Không thể copy PR Summary trên trình duyệt này.");
+}
+
 async function api(path, options = {}) {
   const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
   if (state.token) headers["X-Internal-Token"] = state.token;
@@ -485,7 +502,9 @@ async function loadTaskDetails(taskId) {
   $("metaTokens").textContent = Number(usage.total_tokens ?? (usage.prompt_tokens + usage.completion_tokens)).toLocaleString();
   $("metaCost").textContent = `$${Number(usage.estimated_cost_usd ?? usage.total_cost_usd).toFixed(4)}`;
   $("metaDuration").textContent = `${(Number(usage.duration_ms || 0) / 1000).toFixed(1)}s`;
-  $("btnRollbackTask").classList.toggle("hidden", !task.base_commit_sha || task.status === "ROLLED_BACK");
+  const rollbackUnavailable = ["RUNNING", "QUEUED", "PAUSED", "ROLLED_BACK"].includes(task.status);
+  $("btnRollbackTask").disabled = rollbackUnavailable || !task.base_commit_sha;
+  $("btnRollbackTask").classList.toggle("hidden", rollbackUnavailable || !task.base_commit_sha);
   const plannedFiles = data.planned_files || [];
   const srs = data.srs_document || "";
   $("taskSrsPanel").classList.toggle("hidden", !srs && !plannedFiles.length);
@@ -1109,7 +1128,15 @@ function bindEvents() {
     if (!state.selectedTaskId) return;
     try {
       const result = await api(`/tasks/${state.selectedTaskId}/pr-summary`);
-      await navigator.clipboard.writeText(result.markdown);
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(result.markdown);
+        } catch (_) {
+          copyTextFallback(result.markdown);
+        }
+      } else {
+        copyTextFallback(result.markdown);
+      }
       toast("Đã copy PR Summary.");
     } catch (error) {
       toast(error.message, true);

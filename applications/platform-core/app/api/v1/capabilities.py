@@ -1,23 +1,24 @@
 import asyncio
-import uuid
 import time
+import uuid
 
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
 from app.db.session import get_db
 from app.models.tables import Capability, Project, ProjectCapabilityOverride
-from app.core.config import get_settings
 from app.schemas.capability import (
     CapabilityConfirmRequest,
     CapabilityPatchRequest,
     CapabilityPreviewRequest,
     ProjectCapabilityOverrideRequest,
 )
-from app.services.capability_service import CapabilityInstallError, CapabilityService
-from app.services.settings_service import SettingsService
-from app.services.mcp_client import MCPClient, MCPError
 from app.services.browser_qa_runner import _browser_installed
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from app.services.capability_service import CapabilityInstallError, CapabilityService
+from app.services.mcp_client import MCPClient, MCPError
+from app.services.settings_service import SettingsService, is_loopback_host
 
 router = APIRouter(prefix="/capabilities", tags=["capabilities"])
 project_router = APIRouter(prefix="/projects", tags=["project-capabilities"])
@@ -108,8 +109,15 @@ async def preview_catalog_capability(slug: str) -> dict:
 @router.post("/{capability_id}/test")
 async def test_capability_connection(
     capability_id: uuid.UUID,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    host = request.client.host if request.client else None
+    if not is_loopback_host(host):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="MCP connection tests are available only from the local machine.",
+        )
     capability = await db.get(Capability, capability_id)
     if capability is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Capability not found.")
@@ -127,12 +135,18 @@ async def test_capability_connection(
         if isinstance(key, str) and not environment.get(key)
     ]
     if missing:
-        return {"ok": False, "reason": "Missing required environment values.", "missing_env_keys": missing}
+        return {
+            "ok": False,
+            "status": "ERROR",
+            "reason": "Missing required environment values.",
+            "missing_env_keys": missing,
+        }
     settings = get_settings()
     requires_browser = config.get("requires_browser") is True
     if requires_browser and not _browser_installed(settings.browser_qa_browser_channel):
         return {
             "ok": False,
+            "status": "UNVERIFIED",
             "reason": f"Browser {settings.browser_qa_browser_channel} is not installed or was not detected.",
             "missing_env_keys": [],
         }
