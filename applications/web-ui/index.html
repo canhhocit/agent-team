@@ -123,35 +123,45 @@
                 <span class="mono-label accent-cyan">01 / INPUT</span>
                 <h2>Giao Việc Cho AI Team</h2>
               </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="btnToggleTaskForm" aria-expanded="true" aria-controls="taskFormBody">Thu gọn</button>
             </div>
             <form id="taskForm" class="task-form">
-              <input type="text" id="taskTitle" class="text-input" placeholder="Tiêu đề ngắn (VD: Tạo landing page bán hàng)" required />
-              <label class="mono-label" for="promptTemplateSelect">CHỌN MẪU PROMPT</label>
-              <select id="promptTemplateSelect" class="select-input">
-                <option value="">Tự viết prompt</option>
-              </select>
-              <textarea id="taskDesc" class="textarea-input" rows="4" placeholder="Mô tả chi tiết yêu cầu, tính năng, giao diện mong muốn..."></textarea>
-              <label class="capability-toggle">
-                <input type="checkbox" id="planOnlyCheckbox" />
-                <span>Chỉ lập kế hoạch (Plan Only) — tạo SRS, không sửa file</span>
-              </label>
-              <div class="form-row">
-                <select id="taskTeam" class="select-input">
-                  <option value="">Tự động phân tuyến (BA → DEV → TEST)</option>
-                  <option value="BA">Chỉ BA Team</option>
-                  <option value="DEV">DEV Team</option>
-                  <option value="TEST">TEST Team</option>
+              <div id="taskFormBody" class="task-form-body">
+                <input type="text" id="taskTitle" class="text-input" placeholder="Tiêu đề ngắn (VD: Tạo landing page bán hàng)" required />
+                <label class="mono-label" for="promptTemplateSelect">CHỌN MẪU PROMPT</label>
+                <select id="promptTemplateSelect" class="select-input">
+                  <option value="">Tự viết prompt</option>
                 </select>
-                <button type="submit" class="btn btn-primary" id="btnSubmitTask">
-                  <span>Khởi Chạy</span>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
-                </button>
+                <textarea id="taskDesc" class="textarea-input" rows="4" placeholder="Mô tả chi tiết yêu cầu, tính năng, giao diện mong muốn..."></textarea>
+                <label class="capability-toggle">
+                  <input type="checkbox" id="planOnlyCheckbox" />
+                  <span>Chỉ lập kế hoạch (Plan Only) — tạo SRS, không sửa file</span>
+                </label>
+                <div class="form-row">
+                  <select id="taskTeam" class="select-input">
+                    <option value="">Tự động phân tuyến (BA → DEV → TEST)</option>
+                    <option value="BA">Chỉ BA Team</option>
+                    <option value="DEV">DEV Team</option>
+                    <option value="TEST">TEST Team</option>
+                  </select>
+                  <button type="submit" class="btn btn-primary" id="btnSubmitTask">
+                    <span>Khởi Chạy</span>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
+                  </button>
+                </div>
               </div>
             </form>
 
             <div class="panel-subheader">
               <span class="mono-label">DANH SÁCH TASK</span>
               <button class="btn-icon" id="btnRefreshTasks" title="Làm mới">↻</button>
+            </div>
+            <div class="task-filters" id="taskFilters" role="group" aria-label="Lọc task">
+              <button type="button" class="task-filter active" data-task-filter="ALL" aria-pressed="true">Tất cả</button>
+              <button type="button" class="task-filter" data-task-filter="ACTIVE" aria-pressed="false">Đang chạy</button>
+              <button type="button" class="task-filter" data-task-filter="WAITING" aria-pressed="false">Chờ duyệt</button>
+              <button type="button" class="task-filter" data-task-filter="ERROR" aria-pressed="false">Lỗi</button>
+              <button type="button" class="task-filter" data-task-filter="DONE" aria-pressed="false">Hoàn tất</button>
             </div>
             <div class="task-list scroll-area" id="taskList"></div>
           </div>
@@ -172,6 +182,7 @@
               </div>
             </div>
 
+            <div class="scroll-area workflow-scroll-area">
             <!-- Interactive SDLC Pipeline Graph -->
             <div class="workflow-graph" id="workflowGraph">
               <div class="wf-node" data-node="ba_analysis">
@@ -223,6 +234,7 @@
               <div id="taskSrsContent"></div>
               <div id="taskQaProfiles" class="task-qa-profiles" aria-label="QA profile results"></div>
             </section>
+            </div>
           </div>
 
           <!-- Column 3: Agent Executions & Output -->
@@ -375,35 +387,41 @@
       </section>
       <!-- TAB 6: .ENV SETTINGS -->
       <section class="tab-view" id="tab-settings">
-        <div class="glass-panel full-panel settings-runtime-panel">
+        <div class="glass-panel full-panel settings-panel">
           <div class="panel-header">
             <div>
-              <span class="mono-label accent-cyan">RUNTIME SETTINGS</span>
-              <h2>Models, Giới Hạn &amp; MCP Env</h2>
-              <div class="brand-sub">Giá trị áp dụng cho task tiếp theo. Secret chỉ lưu cục bộ và luôn được che.</div>
+              <span class="mono-label accent-cyan">CẤU HÌNH HỆ THỐNG</span>
+              <h2>Runtime &amp; File .env</h2>
+              <div class="brand-sub">Runtime áp dụng cho task tiếp theo; secret trong giao diện luôn được che.</div>
             </div>
-            <div class="task-controls">
+          </div>
+          <div class="settings-subtabs" role="tablist" aria-label="Nhóm cài đặt">
+            <button type="button" class="settings-subtab active" id="settingsRuntimeTab" role="tab" aria-selected="true" aria-controls="settingsRuntimePanel" data-settings-panel="settingsRuntimePanel">Runtime Settings</button>
+            <button type="button" class="settings-subtab" id="settingsEnvTab" role="tab" aria-selected="false" aria-controls="settingsEnvPanel" data-settings-panel="settingsEnvPanel">File .env</button>
+          </div>
+          <section class="settings-subpanel active" id="settingsRuntimePanel" role="tabpanel" aria-labelledby="settingsRuntimeTab">
+            <div class="settings-panel-actions">
               <button class="btn btn-ghost btn-sm" id="btnTestLlm">Test LLM</button>
               <button class="btn btn-primary btn-sm" id="btnSaveSettings">Lưu Settings</button>
             </div>
-          </div>
-          <div id="runtimeSettingsGrid" class="settings-grid"></div>
-          <div id="mcpEnvSettings" class="settings-grid"></div>
-          <div id="runtimeSettingsStatus" class="brand-sub" role="status" aria-live="polite"></div>
-        </div>
-        <div class="glass-panel full-panel">
-          <div class="panel-header">
-            <div>
-              <span class="mono-label accent-cyan">ENVIRONMENT &amp; SECRETS</span>
-              <h2>Cấu Hình .env Trực Tiếp (Không Cần Sửa Tay)</h2>
-              <div class="brand-sub" id="envPathHint">Đường dẫn: .env</div>
+            <div id="runtimeSettingsGrid" class="settings-grid"></div>
+            <div id="mcpEnvSettings" class="settings-grid"></div>
+            <div id="runtimeSettingsStatus" class="brand-sub" role="status" aria-live="polite"></div>
+          </section>
+          <section class="settings-subpanel" id="settingsEnvPanel" role="tabpanel" aria-labelledby="settingsEnvTab" hidden>
+            <div class="settings-panel-heading">
+              <div>
+                <span class="mono-label accent-cyan">ENVIRONMENT &amp; SECRETS</span>
+                <h3>Cấu Hình .env Trực Tiếp (Không Cần Sửa Tay)</h3>
+                <div class="brand-sub" id="envPathHint">Đường dẫn: .env</div>
+              </div>
+              <div class="task-controls">
+                <button class="btn btn-ghost btn-sm" id="btnReloadEnv">↻ Tải lại</button>
+                <button class="btn btn-primary btn-sm" id="btnSaveEnv">Lưu .env &amp; Áp dụng ngay</button>
+              </div>
             </div>
-            <div class="task-controls">
-              <button class="btn btn-ghost btn-sm" id="btnReloadEnv">↻ Tải lại</button>
-              <button class="btn btn-primary btn-sm" id="btnSaveEnv">Lưu .env &amp; Áp dụng ngay</button>
-            </div>
-          </div>
-          <div id="envSettingsGrid" class="settings-grid scroll-area"></div>
+            <div id="envSettingsGrid" class="settings-grid"></div>
+          </section>
         </div>
       </section>
     </main>

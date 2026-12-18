@@ -5,6 +5,8 @@ const state = {
   projects: [],
   activeProjectCode: localStorage.getItem("aiteam_active_project") || "",
   tasks: [],
+  taskStatusFilter: "ALL",
+  taskFormTouched: false,
   selectedTaskId: null,
   selectedExecutions: [],
   liveExecutionEvents: [],
@@ -454,18 +456,40 @@ function syncModeUI() {
 async function loadTasks() {
   const q = state.activeProjectCode ? `?project_code=${encodeURIComponent(state.activeProjectCode)}` : "";
   state.tasks = await api(`/tasks${q}`);
+  renderTaskList();
+  if (!state.tasks.length && !state.taskFormTouched) setTaskFormExpanded(true);
+  if (!state.selectedTaskId && state.tasks.length) {
+    selectTask(state.tasks[0].id);
+  }
+}
+
+function taskMatchesFilter(task, filter) {
+  const status = String(task.status || "").toUpperCase();
+  if (filter === "ACTIVE") return ["RUNNING", "QUEUED", "PAUSED"].includes(status);
+  if (filter === "WAITING") return ["WAITING_APPROVAL", "WAITING_USER"].includes(status);
+  if (filter === "ERROR") return ["FAILED", "ERROR", "ESCALATED", "CANCELLED"].includes(status);
+  if (filter === "DONE") return ["COMPLETED", "PLAN_COMPLETED", "ROLLED_BACK", "DONE"].includes(status);
+  return true;
+}
+
+function renderTaskList() {
   const list = $("taskList");
   if (!state.tasks.length) {
     list.innerHTML = `<div class="empty-state">Chưa có task nào cho dự án này.</div>`;
     return;
   }
-  list.innerHTML = state.tasks
+  const tasks = state.tasks.filter((task) => taskMatchesFilter(task, state.taskStatusFilter));
+  if (!tasks.length) {
+    list.innerHTML = `<div class="empty-state">Không có task phù hợp với bộ lọc này.</div>`;
+    return;
+  }
+  list.innerHTML = tasks
     .map(
       (t) => `
     <div class="task-card ${t.id === state.selectedTaskId ? "selected" : ""}" data-id="${t.id}">
       <div class="task-card-top">
         <div class="task-card-title">${escapeHtml(t.title)}</div>
-        <span class="status-badge st-${t.status}">${t.status}</span>
+        <span class="status-badge st-${escapeHtml(t.status)}">${escapeHtml(t.status)}</span>
       </div>
       <div class="task-card-desc">${escapeHtml(t.description)}</div>
       <div class="task-card-usage mono-label">${Number(t.usage?.total_tokens || 0).toLocaleString()} tokens · $${Number(t.usage?.estimated_cost_usd || 0).toFixed(4)} · ${(Number(t.usage?.duration_ms || 0) / 1000).toFixed(1)}s</div>
@@ -476,10 +500,6 @@ async function loadTasks() {
   list.querySelectorAll(".task-card").forEach((card) => {
     card.addEventListener("click", () => selectTask(card.dataset.id));
   });
-
-  if (!state.selectedTaskId && state.tasks.length) {
-    selectTask(state.tasks[0].id);
-  }
 }
 
 async function selectTask(taskId) {
@@ -510,7 +530,12 @@ async function loadTaskDetails(taskId) {
   const apiContract = data.api_contract || {};
   const qaProfiles = data.qa_evidence?.profiles || {};
   const browserQa = data.qa_evidence?.browser || {};
-  $("taskSrsPanel").classList.toggle("hidden", !srs && !plannedFiles.length && !apiContract.endpoints?.length);
+  const hasQaEvidence = Object.values(qaProfiles).some((item) => item?.status && item.status !== "NOT_RUN")
+    || Boolean(browserQa.status && browserQa.status !== "NOT_RUN");
+  $("taskSrsPanel").classList.toggle(
+    "hidden",
+    !srs && !plannedFiles.length && !apiContract.endpoints?.length && !hasQaEvidence,
+  );
   $("taskSrsContent").innerHTML = `${plannedFiles.length ? `<strong>Files dự kiến:</strong><ul>${plannedFiles.map((path) => `<li><code>${escapeHtml(path)}</code></li>`).join("")}</ul>` : ""}${srs ? `<details><summary>Xem SRS</summary><pre>${escapeHtml(srs)}</pre></details>` : ""}${apiContract.endpoints?.length ? `<details><summary>Shared API Contract</summary><pre>${escapeHtml(JSON.stringify(apiContract, null, 2))}</pre></details>` : ""}`;
   const qaRows = [
     ["Backend QA", qaProfiles.python],
@@ -528,19 +553,45 @@ async function loadTaskDetails(taskId) {
 
 function renderWorkflowGraph(taskStatus, currentNode) {
   const order = ["ba_analysis", "human_approval", "dev_implementation", "test_verification"];
-  const activeIdx = currentNode ? order.indexOf(currentNode) : -1;
-  const isDone = ["COMPLETED", "PLAN_COMPLETED", "ROLLED_BACK", "DONE"].includes(taskStatus);
+  const status = String(taskStatus || "").toUpperCase();
+  const nodeName = String(currentNode || "").toLowerCase();
+  let activeIdx = order.indexOf(nodeName);
+  if (activeIdx < 0) {
+    if (nodeName.includes("dev")) activeIdx = 2;
+    else if (nodeName.includes("test") || nodeName.includes("qa")) activeIdx = 3;
+    else if (nodeName.includes("approval")) activeIdx = 1;
+    else if (nodeName.includes("ba") || nodeName.includes("contract") || nodeName.includes("clarification")) activeIdx = 0;
+  }
+  const isDone = ["COMPLETED", "PLAN_COMPLETED", "ROLLED_BACK", "DONE"].includes(status);
+  const isWaiting = ["WAITING_APPROVAL", "WAITING_USER"].includes(status);
+  const isPaused = status === "PAUSED";
+  const isFailed = ["FAILED", "ERROR", "ESCALATED"].includes(status);
+  const isCancelled = status === "CANCELLED";
+  if (isWaiting && activeIdx < 0) activeIdx = 1;
+  if (activeIdx < 0 && (isFailed || isCancelled || isPaused)) activeIdx = order.length - 1;
 
   const nodes = document.querySelectorAll("#workflowGraph .wf-node");
   const connectors = document.querySelectorAll("#workflowGraph .wf-connector");
 
   nodes.forEach((node, idx) => {
-    node.classList.remove("active", "done");
+    node.classList.remove("active", "done", "paused", "waiting", "failed", "cancelled");
     const badge = node.querySelector(".wf-badge");
     if (isDone || (activeIdx > -1 && idx < activeIdx)) {
       node.classList.add("done");
       badge.textContent = "DONE";
-    } else if (idx === activeIdx && taskStatus !== "FAILED" && taskStatus !== "CANCELLED") {
+    } else if (idx === activeIdx && isWaiting) {
+      node.classList.add("waiting");
+      badge.textContent = "WAITING";
+    } else if (idx === activeIdx && isPaused) {
+      node.classList.add("paused");
+      badge.textContent = "PAUSED";
+    } else if (idx === activeIdx && isFailed) {
+      node.classList.add("failed");
+      badge.textContent = status;
+    } else if (idx === activeIdx && isCancelled) {
+      node.classList.add("cancelled");
+      badge.textContent = "CANCELLED";
+    } else if (idx === activeIdx && !isDone) {
       node.classList.add("active");
       badge.textContent = "RUNNING";
     } else {
@@ -549,7 +600,10 @@ function renderWorkflowGraph(taskStatus, currentNode) {
   });
 
   connectors.forEach((conn, idx) => {
-    conn.classList.toggle("flowing", !isDone && activeIdx > idx);
+    conn.classList.toggle(
+      "flowing",
+      !isDone && !isFailed && !isCancelled && activeIdx > idx,
+    );
   });
 }
 
@@ -1068,6 +1122,36 @@ function bindEvents() {
     });
   });
 
+  $("btnToggleTaskForm").addEventListener("click", () => {
+    state.taskFormTouched = true;
+    setTaskFormExpanded($("taskFormBody").hidden);
+  });
+  document.querySelectorAll("[data-task-filter]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.taskStatusFilter = button.dataset.taskFilter;
+      document.querySelectorAll("[data-task-filter]").forEach((item) => {
+        const selected = item === button;
+        item.classList.toggle("active", selected);
+        item.setAttribute("aria-pressed", String(selected));
+      });
+      renderTaskList();
+    });
+  });
+  document.querySelectorAll("[data-settings-panel]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const selectedPanel = button.dataset.settingsPanel;
+      document.querySelectorAll("[data-settings-panel]").forEach((tab) => {
+        const selected = tab === button;
+        tab.classList.toggle("active", selected);
+        tab.setAttribute("aria-selected", String(selected));
+      });
+      document.querySelectorAll(".settings-subpanel").forEach((panel) => {
+        panel.hidden = panel.id !== selectedPanel;
+        panel.classList.toggle("active", panel.id === selectedPanel);
+      });
+    });
+  });
+
   $("projectSelect").addEventListener("change", async (e) => {
     state.activeProjectCode = e.target.value;
     state.selectedTaskId = null;
@@ -1105,6 +1189,8 @@ function bindEvents() {
     $("taskTitle").value = "";
     $("taskDesc").value = "";
     $("planOnlyCheckbox").checked = false;
+    state.taskFormTouched = true;
+    setTaskFormExpanded(false);
     toast("Đã khởi chạy Task!");
     await loadTasks();
     selectTask(created.id);
@@ -1225,6 +1311,14 @@ function bindEvents() {
     toast(`Đã tạo dự án ${proj.code}`);
     await refreshAll();
   });
+}
+
+function setTaskFormExpanded(expanded) {
+  const body = $("taskFormBody");
+  const button = $("btnToggleTaskForm");
+  body.hidden = !expanded;
+  button.setAttribute("aria-expanded", String(expanded));
+  button.textContent = expanded ? "Thu gọn" : "Tạo task";
 }
 
 async function bootstrap() {
