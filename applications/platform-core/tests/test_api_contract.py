@@ -7,6 +7,7 @@ from app.core.config import get_settings
 from app.models.tables import Task
 from app.workflow.teams import (
     _validate_api_contract,
+    _validate_disjoint_dev_outputs,
     generate_api_contract,
     run_dev_team,
     should_generate_api_contract,
@@ -56,6 +57,12 @@ class ContractRuntime:
         else:
             content = "Architecture: FastAPI backend and plain JS frontend."
         return {"content": content}
+
+
+class EmptyContractRuntime(ContractRuntime):
+    async def run_agent(self, db, *, agent_code, prompt, **kwargs):
+        self.prompts[agent_code] = prompt
+        return {"content": '{"endpoints": []}'}
 
 
 def _git(source, *args):
@@ -115,6 +122,23 @@ def test_api_contract_rejects_invalid_paths(path):
         )
 
 
+def test_fullstack_dev_outputs_enforce_file_ownership():
+    with pytest.raises(ValueError, match="assigned ownership"):
+        _validate_disjoint_dev_outputs(
+            {"app/api.py": "server"},
+            [],
+            {"app/main.py": "wrong owner"},
+            [],
+        )
+
+    _validate_disjoint_dev_outputs(
+        {"server.js": "server"},
+        [],
+        {"frontend.js": "browser"},
+        [],
+    )
+
+
 @pytest.mark.asyncio
 async def test_contract_generated_only_for_cross_layer_work(tmp_path, monkeypatch):
     settings = get_settings()
@@ -135,6 +159,43 @@ async def test_contract_generated_only_for_cross_layer_work(tmp_path, monkeypatc
     }
     assert not should_generate_api_contract(backend_only)
     assert await generate_api_contract(backend_only, runtime, FakeDB(None)) is None
+
+
+@pytest.mark.asyncio
+async def test_empty_api_contract_is_ignored_for_cross_layer_task(tmp_path, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "workspace_root", tmp_path / "workspace")
+    contract = await generate_api_contract(
+        _state(),
+        EmptyContractRuntime(),
+        FakeDB(None),
+    )
+    assert contract == {}
+
+
+@pytest.mark.asyncio
+async def test_python_only_task_calls_only_backend_dev_agent(tmp_path, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "workspace_root", tmp_path / "workspace")
+    source = settings.workspace_root / "contract-demo" / "source"
+    source.mkdir(parents=True)
+    _git(source, "init", "-b", "main")
+    _git(source, "config", "user.email", "test@example.com")
+    _git(source, "config", "user.name", "API contract test")
+    (source / "README.md").write_text("base\n", encoding="utf-8")
+    _git(source, "add", "README.md")
+    _git(source, "commit", "-m", "chore: base")
+
+    state = {
+        **_state(),
+        "goal": "Fix the Python discount calculation when the value is zero.",
+        "srs_document": "Correct the discount calculation bug and add a regression test.",
+        "planned_files": ["app/pricing.py"],
+    }
+    runtime = ContractRuntime()
+    await run_dev_team(state, runtime, FakeDB(type("FakeTask", (), {"base_commit_sha": None})()))
+
+    assert list(runtime.prompts) == ["dev_backend"]
 
 
 @pytest.mark.asyncio

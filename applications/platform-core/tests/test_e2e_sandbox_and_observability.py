@@ -48,6 +48,8 @@ async def test_full_e2e_library_management_and_observability(tmp_path: Path):
         user_prompt = body["messages"][-1]["content"].lower()
         if "check only for material ambiguity" in user_prompt:
             content = '{"clarification_questions": []}'
+        elif "produce one concise api contract" in user_prompt:
+            content = '{"endpoints": []}'
         elif "qa lead" in sys_prompt.lower():
             content = "PASS: 100% tests passed"
         elif "backend" in sys_prompt.lower():

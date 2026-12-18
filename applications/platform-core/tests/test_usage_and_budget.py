@@ -1,10 +1,8 @@
+import asyncio
 from pathlib import Path
 
 import httpx
 import pytest
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-
 from app.core.config import get_settings
 from app.db.base import Base
 from app.models.tables import Project, Task, UsageLog
@@ -14,7 +12,9 @@ from app.services.llm_gateway import (
     TokenBudgetExceededError,
 )
 from app.services.settings_service import SettingsService
-from app.services.usage_service import task_usage_summary
+from app.services.usage_service import record_usage, task_usage_summary
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
 @pytest.fixture
@@ -129,6 +129,34 @@ async def test_task_token_budget_blocks_the_next_llm_call(usage_db, monkeypatch)
     with pytest.raises(TokenBudgetExceededError, match="TOKEN_BUDGET_EXCEEDED"):
         await gateway.chat_completion(db, **kwargs)
     assert requests == 1
+
+
+async def test_parallel_usage_writes_serialize_on_sqlite(usage_db):
+    db, _project, task = usage_db
+    factory = async_sessionmaker(
+        db.bind,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    async def write_usage(role: str) -> None:
+        async with factory() as writer:
+            await record_usage(
+                writer,
+                task_id=task.id,
+                role=role,
+                model="test-model",
+                input_tokens=2,
+                output_tokens=3,
+                duration_ms=10,
+            )
+
+    await asyncio.gather(write_usage("ba"), write_usage("dev"))
+
+    async with factory() as reader:
+        rows = (await reader.scalars(select(UsageLog).where(UsageLog.task_id == task.id))).all()
+    assert {row.role for row in rows} == {"ba", "dev"}
+    assert len(rows) == 2
 
 
 async def test_http_429_retries_and_honors_retry_after(usage_db, monkeypatch):

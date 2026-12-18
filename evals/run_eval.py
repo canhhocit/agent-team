@@ -77,10 +77,29 @@ CREATE TABLE IF NOT EXISTS eval_results (
     total_tokens INTEGER NOT NULL DEFAULT 0,
     estimated_cost_usd REAL NOT NULL DEFAULT 0,
     duration_ms INTEGER NOT NULL DEFAULT 0,
-    changed_files_count INTEGER NOT NULL DEFAULT 0,
+    changed_files_count INTEGER,
+    api_contract_present INTEGER,
     failure_reason TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (run_id, task_id)
 );
+"""
+EVAL_RESULTS_TABLE = """
+CREATE TABLE eval_results (
+    run_id TEXT NOT NULL REFERENCES eval_runs(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    status TEXT NOT NULL,
+    expected_status TEXT NOT NULL,
+    matched_expectation INTEGER,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    changed_files_count INTEGER,
+    api_contract_present INTEGER,
+    failure_reason TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (run_id, task_id)
+)
 """
 
 
@@ -99,7 +118,49 @@ def _result_connection(database_path: Path) -> sqlite3.Connection:
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute("PRAGMA synchronous=NORMAL")
     connection.executescript(SCHEMA)
+    _migrate_eval_results(connection)
     return connection
+
+
+def _migrate_eval_results(connection: sqlite3.Connection) -> None:
+    columns = {
+        row["name"]: row
+        for row in connection.execute("PRAGMA table_info(eval_results)").fetchall()
+    }
+    if "changed_files_count" in columns and columns["changed_files_count"]["notnull"]:
+        connection.execute("BEGIN")
+        connection.execute("ALTER TABLE eval_results RENAME TO eval_results_previous")
+        connection.execute(EVAL_RESULTS_TABLE)
+        previous_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(eval_results_previous)"
+            ).fetchall()
+        }
+        fields = (
+            "run_id", "task_id", "category", "status", "expected_status",
+            "matched_expectation", "retry_count", "total_tokens",
+            "estimated_cost_usd", "duration_ms", "changed_files_count",
+            "api_contract_present", "failure_reason",
+        )
+        select_fields = [
+            field if field in previous_columns else "NULL AS api_contract_present"
+            for field in fields
+        ]
+        connection.execute(
+            "INSERT INTO eval_results ("
+            + ", ".join(fields)
+            + ") SELECT "
+            + ", ".join(select_fields)
+            + " FROM eval_results_previous"
+        )
+        connection.execute("DROP TABLE eval_results_previous")
+        connection.commit()
+    elif "api_contract_present" not in columns:
+        connection.execute(
+            "ALTER TABLE eval_results ADD COLUMN api_contract_present INTEGER"
+        )
+        connection.commit()
 
 
 def load_tasks(
@@ -295,8 +356,9 @@ def _store_result(database_path: Path, run_id: str, result: dict[str, Any]) -> N
                 INSERT OR REPLACE INTO eval_results (
                     run_id, task_id, category, status, expected_status,
                     matched_expectation, retry_count, total_tokens,
-                    estimated_cost_usd, duration_ms, changed_files_count, failure_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    estimated_cost_usd, duration_ms, changed_files_count,
+                    api_contract_present, failure_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
             (
                 run_id,
@@ -313,7 +375,12 @@ def _store_result(database_path: Path, run_id: str, result: dict[str, Any]) -> N
                 result.get("total_tokens", 0),
                 result.get("estimated_cost_usd", 0),
                 result.get("duration_ms", 0),
-                result.get("changed_files_count", 0),
+                result.get("changed_files_count"),
+                (
+                    None
+                    if result.get("api_contract_present") is None
+                    else int(bool(result["api_contract_present"]))
+                ),
                 result.get("failure_reason", "")[:1200],
             ),
         )
@@ -706,7 +773,8 @@ async def _collect_actual_result(
         total_tokens, cost = usage.one()
     status = _eval_status(task, approval_action)
     changed_files = _changed_files(source, base_commit)
-    api_contract_present = bool(
+    api_contract_present = task.api_contract_json is not None
+    has_nonempty_api_contract = bool(
         isinstance(task.api_contract_json, dict)
         and task.api_contract_json.get("endpoints")
     )
@@ -714,7 +782,7 @@ async def _collect_actual_result(
     reasons = []
     if not matched:
         reasons.append(f"expected {task_spec['expected_status']}, got {status}")
-    if task_spec["expect_api_contract"] and not api_contract_present:
+    if task_spec["expect_api_contract"] and not has_nonempty_api_contract:
         matched = False
         reasons.append("expected a non-empty API contract")
     if task_spec["expect_no_file_changes"] and changed_files:
@@ -738,8 +806,78 @@ async def _collect_actual_result(
         "estimated_cost_usd": float(cost or 0),
         "duration_ms": duration_ms,
         "changed_files_count": len(changed_files),
+        "api_contract_present": api_contract_present,
         "failure_reason": "" if matched else str(failure_reason)[:1200],
     }
+
+
+async def _collect_partial_result(
+    core: dict[str, Any],
+    runner: Any,
+    task_id: uuid.UUID | None,
+    source: Path | None,
+    base_commit: str | None,
+    result: dict[str, Any],
+) -> None:
+    if task_id is not None:
+        try:
+            async with core["AsyncSessionLocal"]() as db:
+                task = await db.get(core["Task"], task_id)
+                if task is not None:
+                    result["retry_count"] = int(task.retry_count or 0)
+                    result["api_contract_present"] = task.api_contract_json is not None
+                    usage = await db.execute(
+                        core["select"](
+                            core["func"].coalesce(
+                                core["func"].sum(core["UsageLog"].total_tokens), 0
+                            ),
+                            core["func"].coalesce(
+                                core["func"].sum(
+                                    core["UsageLog"].estimated_cost_usd
+                                ),
+                                0,
+                            ),
+                        ).where(core["UsageLog"].task_id == task_id)
+                    )
+                    total_tokens, cost = usage.one()
+                    result["total_tokens"] = int(total_tokens or 0)
+                    result["estimated_cost_usd"] = float(cost or 0)
+        except Exception as exc:  # noqa: BLE001 - preserve the original task failure.
+            result["failure_reason"] = (
+                f"{result['failure_reason']}; partial metrics unavailable: {exc}"
+            )[:1200]
+
+        if result.get("api_contract_present") is not True:
+            try:
+                checkpoint_value = await _checkpoint_api_contract_present(runner, task_id)
+                if checkpoint_value is not None:
+                    result["api_contract_present"] = checkpoint_value
+            except Exception as exc:  # noqa: BLE001 - preserve the original task failure.
+                result["failure_reason"] = (
+                    f"{result['failure_reason']}; checkpoint metrics unavailable: {exc}"
+                )[:1200]
+
+    if source is not None and base_commit is not None:
+        try:
+            result["changed_files_count"] = len(_changed_files(source, base_commit))
+        except EvalError:
+            result["changed_files_count"] = None
+
+
+async def _checkpoint_api_contract_present(
+    runner: Any,
+    task_id: uuid.UUID,
+) -> bool | None:
+    graph = getattr(runner, "graph", None)
+    if graph is None:
+        return None
+    snapshot = await graph.aget_state(
+        {"configurable": {"thread_id": f"task-{task_id}"}}
+    )
+    values = getattr(snapshot, "values", None)
+    if not isinstance(values, dict) or "api_contract" not in values:
+        return None
+    return values["api_contract"] is not None
 
 
 async def run_workflow_tasks(
@@ -829,9 +967,13 @@ async def run_workflow_tasks(
                     "total_tokens": 0,
                     "estimated_cost_usd": 0,
                     "duration_ms": 0,
-                    "changed_files_count": 0,
+                    "changed_files_count": None,
+                    "api_contract_present": None,
                     "failure_reason": "",
                 }
+                task_id = None
+                source = None
+                base_commit = None
                 try:
                     workspace_root = Path(temporary.name).resolve()
                     settings.workspace_root = workspace_root
@@ -883,9 +1025,15 @@ async def run_workflow_tasks(
                     task_result["failure_reason"] = str(exc)[:1200]
                     task_result["duration_ms"] = int((time.perf_counter() - started) * 1000)
                     timed_out = True
+                    await _collect_partial_result(
+                        core, runner, task_id, source, base_commit, task_result
+                    )
                 except Exception as exc:  # noqa: BLE001 - record per-task failures in benchmark metrics.
                     task_result["failure_reason"] = str(exc)[:1200]
                     task_result["duration_ms"] = int((time.perf_counter() - started) * 1000)
+                    await _collect_partial_result(
+                        core, runner, task_id, source, base_commit, task_result
+                    )
                 finally:
                     try:
                         _store_result(database_path, run_id, task_result)

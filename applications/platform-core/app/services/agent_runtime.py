@@ -1,10 +1,7 @@
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
-
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import PermissionTier
 from app.models.tables import AgentDefinition, AgentExecution
@@ -13,6 +10,9 @@ from app.services.event_bus import get_event_bus
 from app.services.llm_gateway import LLMGatewayClient
 from app.services.mcp_client import MCPClient
 from app.services.settings_service import SettingsService
+from app.services.usage_service import is_sqlite_session, run_sqlite_write
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 TIER_RANK: dict[str, int] = {
     PermissionTier.READ_WORKSPACE.value: 1,
@@ -53,7 +53,7 @@ class AgentRuntime:
 
     async def publish_event(self, payload: dict[str, Any]) -> None:
         await self.event_publisher(
-            {"timestamp": datetime.now(timezone.utc).isoformat(), **payload}
+            {"timestamp": datetime.now(UTC).isoformat(), **payload}
         )
 
     async def require_permission(
@@ -111,24 +111,47 @@ class AgentRuntime:
 
         dynamic_model = await self.settings_service.model_for_role(db, role) if role else None
         chosen_model = model_override or dynamic_model or agent_def.default_model_alias
-        execution = AgentExecution(
-            task_id=task_id,
-            agent_def_id=agent_def.id,
-            workflow_run_id=workflow_run_id,
-            instance_label=instance_label or f"{agent_code}#1",
-            model_used=chosen_model,
-            status="RUNNING",
-            input_summary=prompt[:500],
+        execution_id = uuid.uuid4()
+        independent_sqlite_writes = (
+            commit_execution_before_call and is_sqlite_session(db)
         )
-        db.add(execution)
-        await db.flush()
-        if commit_execution_before_call:
+        execution = None
+        if independent_sqlite_writes:
+            async def create_execution(write_db: AsyncSession) -> None:
+                write_db.add(
+                    AgentExecution(
+                        id=execution_id,
+                        task_id=task_id,
+                        agent_def_id=agent_def.id,
+                        workflow_run_id=workflow_run_id,
+                        instance_label=instance_label or f"{agent_code}#1",
+                        model_used=chosen_model,
+                        status="RUNNING",
+                        input_summary=prompt[:500],
+                    )
+                )
+
+            await run_sqlite_write(db, create_execution)
+        else:
+            execution = AgentExecution(
+                id=execution_id,
+                task_id=task_id,
+                agent_def_id=agent_def.id,
+                workflow_run_id=workflow_run_id,
+                instance_label=instance_label or f"{agent_code}#1",
+                model_used=chosen_model,
+                status="RUNNING",
+                input_summary=prompt[:500],
+            )
+            db.add(execution)
+            await db.flush()
+        if commit_execution_before_call and not independent_sqlite_writes:
             await db.commit()
         await self.publish_event(
             {
                 "type": "EXECUTION_LOG",
                 "task_id": str(task_id),
-                "execution_id": str(execution.id),
+                "execution_id": str(execution_id),
                 "agent_code": agent_code,
                 "status": "RUNNING",
                 "message": f"{agent_code} started.",
@@ -140,7 +163,7 @@ class AgentRuntime:
                 db,
                 project_id=project_id,
                 task_id=task_id,
-                execution_id=execution.id,
+                execution_id=execution_id,
                 model_alias=chosen_model,
                 fallback_alias=agent_def.fallback_model_alias,
                 messages=[
@@ -148,43 +171,71 @@ class AgentRuntime:
                     {"role": "user", "content": prompt},
                 ],
                 role=role or "dev",
+                independent_usage_write=independent_sqlite_writes,
             )
-            execution.model_used = result["model_used"]
-            execution.status = "COMPLETED"
-            execution.output_summary = result["content"][:1000]
-            execution.finished_at = datetime.now(timezone.utc)
-            await db.flush()
-            if commit_execution_before_call:
+            finished_at = datetime.now(UTC)
+            if independent_sqlite_writes:
+                async def complete_execution(write_db: AsyncSession) -> None:
+                    row = await write_db.get(AgentExecution, execution_id)
+                    if row is None:
+                        raise RuntimeError("Agent execution disappeared before completion.")
+                    row.model_used = result["model_used"]
+                    row.status = "COMPLETED"
+                    row.output_summary = result["content"][:1000]
+                    row.finished_at = finished_at
+
+                await run_sqlite_write(db, complete_execution)
+            else:
+                execution.model_used = result["model_used"]
+                execution.status = "COMPLETED"
+                execution.output_summary = result["content"][:1000]
+                execution.finished_at = finished_at
+                await db.flush()
+            if commit_execution_before_call and not independent_sqlite_writes:
                 await db.commit()
             await self.publish_event(
                 {
                     "type": "EXECUTION_LOG",
                     "task_id": str(task_id),
-                    "execution_id": str(execution.id),
+                    "execution_id": str(execution_id),
                     "agent_code": agent_code,
                     "status": "COMPLETED",
                     "message": result["content"][:240],
                 }
             )
             return {
-                "execution_id": str(execution.id),
+                "execution_id": str(execution_id),
                 "agent_code": agent_code,
                 "model_used": result["model_used"],
                 "content": result["content"],
                 "cost_usd": result["cost_usd"],
             }
         except Exception as exc:
-            execution.status = "FAILED"
-            execution.output_summary = str(exc)[:500]
-            execution.finished_at = datetime.now(timezone.utc)
-            await db.flush()
-            if commit_execution_before_call:
+            finished_at = datetime.now(UTC)
+            if independent_sqlite_writes:
+                error_message = str(exc)[:500]
+
+                async def fail_execution(write_db: AsyncSession) -> None:
+                    row = await write_db.get(AgentExecution, execution_id)
+                    if row is None:
+                        raise RuntimeError("Agent execution disappeared before failure.")
+                    row.status = "FAILED"
+                    row.output_summary = error_message
+                    row.finished_at = finished_at
+
+                await run_sqlite_write(db, fail_execution)
+            else:
+                execution.status = "FAILED"
+                execution.output_summary = str(exc)[:500]
+                execution.finished_at = finished_at
+                await db.flush()
+            if commit_execution_before_call and not independent_sqlite_writes:
                 await db.commit()
             await self.publish_event(
                 {
                     "type": "EXECUTION_LOG",
                     "task_id": str(task_id),
-                    "execution_id": str(execution.id),
+                    "execution_id": str(execution_id),
                     "agent_code": agent_code,
                     "status": "FAILED",
                     "message": "Agent execution failed.",

@@ -11,7 +11,12 @@ import structlog
 from app.core.config import get_settings
 from app.models.tables import LlmUsageLog, Project, Task, UsageLog
 from app.services.settings_service import SettingsService
-from app.services.usage_service import estimate_tokens, estimated_cost
+from app.services.usage_service import (
+    estimate_tokens,
+    estimated_cost,
+    is_sqlite_session,
+    run_sqlite_write,
+)
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -203,6 +208,7 @@ class LLMGatewayClient:
         temperature: float = 0.2,
         max_tokens: int | None = None,
         role: str = "dev",
+        independent_usage_write: bool = False,
     ) -> dict:
         if project_id is not None:
             await self.check_budget(db, project_id)
@@ -299,35 +305,53 @@ class LLMGatewayClient:
                     if reported_cost not in (None, "")
                     else estimated_cost(model_used, prompt_tokens, completion_tokens)
                 )
-                if project_id is not None:
-                    db.add(
-                        LlmUsageLog(
-                            project_id=project_id,
+                async def persist_usage(
+                    write_db: AsyncSession,
+                    *,
+                    provider: str = provider_used,
+                    model: str = model_used,
+                    input_count: int = prompt_tokens,
+                    output_count: int = completion_tokens,
+                    cost: Decimal = cost_usd,
+                    latency: int = latency_ms,
+                    candidate_index: int = idx,
+                    estimated: bool = is_estimated,
+                    reported_cost_value: object = reported_cost,
+                ) -> None:
+                    if project_id is not None:
+                        write_db.add(
+                            LlmUsageLog(
+                                project_id=project_id,
+                                task_id=task_id,
+                                execution_id=execution_id,
+                                provider=provider,
+                                model_id=model,
+                                prompt_tokens=input_count,
+                                completion_tokens=output_count,
+                                cost_usd=cost,
+                                latency_ms=latency,
+                                status="SUCCESS" if candidate_index == 0 else "FALLBACK_SUCCESS",
+                            )
+                        )
+                    write_db.add(
+                        UsageLog(
                             task_id=task_id,
-                            execution_id=execution_id,
-                            provider=provider_used,
-                            model_id=model_used,
-                            prompt_tokens=prompt_tokens,
-                            completion_tokens=completion_tokens,
-                            cost_usd=cost_usd,
-                            latency_ms=latency_ms,
-                            status="SUCCESS" if idx == 0 else "FALLBACK_SUCCESS",
+                            role=role if role in {"ba", "dev", "qa"} else "dev",
+                            model=str(model)[:128],
+                            input_tokens=input_count,
+                            output_tokens=output_count,
+                            total_tokens=input_count + output_count,
+                            estimated_cost_usd=cost,
+                            duration_ms=latency,
+                            is_estimated=estimated or reported_cost_value in (None, ""),
                         )
                     )
-                db.add(
-                    UsageLog(
-                        task_id=task_id,
-                        role=role if role in {"ba", "dev", "qa"} else "dev",
-                        model=str(model_used)[:128],
-                        input_tokens=prompt_tokens,
-                        output_tokens=completion_tokens,
-                        total_tokens=prompt_tokens + completion_tokens,
-                        estimated_cost_usd=cost_usd,
-                        duration_ms=latency_ms,
-                        is_estimated=is_estimated or reported_cost in (None, ""),
-                    )
-                )
-                await db.flush()
+                    await write_db.flush()
+
+                if independent_usage_write and is_sqlite_session(db):
+                    await run_sqlite_write(db, persist_usage)
+                else:
+                    await persist_usage(db)
                 return {
                     "model_used": model_used,
                     "content": content,
@@ -344,17 +368,29 @@ class LLMGatewayClient:
                 last_error = LLMGatewayError(safe_error)
                 logger.warning("llm_call_failed", model=candidate, error=safe_error)
                 if project_id is not None:
-                    db.add(
-                        LlmUsageLog(
-                            project_id=project_id,
-                            task_id=task_id,
-                            execution_id=execution_id,
-                            provider="litellm",
-                            model_id=candidate,
-                            latency_ms=latency_ms,
-                            status="FAILED",
+                    async def persist_failed_usage(
+                        write_db: AsyncSession,
+                        *,
+                        provider: str = provider_used,
+                        failed_model: str = candidate,
+                        latency: int = latency_ms,
+                    ) -> None:
+                        write_db.add(
+                            LlmUsageLog(
+                                project_id=project_id,
+                                task_id=task_id,
+                                execution_id=execution_id,
+                                provider=provider,
+                                model_id=failed_model,
+                                latency_ms=latency,
+                                status="FAILED",
+                            )
                         )
-                    )
-                await db.flush()
+                        await write_db.flush()
+
+                    if independent_usage_write and is_sqlite_session(db):
+                        await run_sqlite_write(db, persist_failed_usage)
+                    else:
+                        await persist_failed_usage(db)
 
         raise LLMGatewayError(f"All model candidates failed: {last_error}")

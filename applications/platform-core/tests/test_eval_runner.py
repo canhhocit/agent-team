@@ -1,15 +1,19 @@
 import sqlite3
 import sys
 import tempfile
+import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from evals.run_eval import (
+    _checkpoint_api_contract_present,
     _insert_run,
     _parse_args,
+    _result_connection,
     _store_result,
     compare_runs,
     load_tasks,
@@ -123,3 +127,81 @@ def test_compare_calculates_deltas_and_detects_regression(tmp_path):
         ("E01", "PASS", "FAIL", True),
         ("E02", "FAIL", "PASS", False),
     }
+
+
+def test_result_schema_migrates_and_keeps_partial_metrics_nullable(tmp_path):
+    database_path = tmp_path / "legacy-results.db"
+    with sqlite3.connect(database_path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE eval_runs (
+                id TEXT PRIMARY KEY, git_commit TEXT NOT NULL, ba_model TEXT NOT NULL,
+                dev_model TEXT NOT NULL, qa_model TEXT NOT NULL, notes TEXT NOT NULL,
+                started_at TEXT NOT NULL, pass_rate REAL, first_pass_rate REAL,
+                avg_tokens REAL, avg_duration_ms REAL
+            );
+            CREATE TABLE eval_results (
+                run_id TEXT NOT NULL REFERENCES eval_runs(id) ON DELETE CASCADE,
+                task_id TEXT NOT NULL, category TEXT NOT NULL, status TEXT NOT NULL,
+                expected_status TEXT NOT NULL, matched_expectation INTEGER,
+                retry_count INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
+                estimated_cost_usd REAL NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0,
+                changed_files_count INTEGER NOT NULL DEFAULT 0,
+                failure_reason TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (run_id, task_id)
+            );
+            INSERT INTO eval_runs (id, git_commit, ba_model, dev_model, qa_model, notes, started_at)
+            VALUES ('legacy', 'commit', 'ba', 'dev', 'qa', '', 'now');
+            INSERT INTO eval_results (
+                run_id, task_id, category, status, expected_status,
+                changed_files_count, failure_reason
+            ) VALUES ('legacy', 'E01', 'unit', 'FAIL', 'PASS', 0, 'old failure');
+            """
+        )
+
+    with _result_connection(database_path) as connection:
+        migrated = connection.execute(
+            "SELECT changed_files_count, api_contract_present, failure_reason "
+            "FROM eval_results WHERE run_id = 'legacy' AND task_id = 'E01'"
+        ).fetchone()
+        changed_count = next(
+            row for row in connection.execute("PRAGMA table_info(eval_results)")
+            if row["name"] == "changed_files_count"
+        )
+    assert tuple(migrated) == (0, None, "old failure")
+    assert changed_count["notnull"] == 0
+
+    _store_result(
+        database_path,
+        "legacy",
+        {
+            "task_id": "E02",
+            "category": "unit",
+            "status": "ERROR",
+            "expected_status": "PASS",
+            "matched_expectation": False,
+            "changed_files_count": None,
+            "api_contract_present": True,
+            "failure_reason": "stopped after contract generation",
+        },
+    )
+    with sqlite3.connect(database_path) as connection:
+        partial = connection.execute(
+            "SELECT changed_files_count, api_contract_present FROM eval_results "
+            "WHERE run_id = 'legacy' AND task_id = 'E02'"
+        ).fetchone()
+    assert partial == (None, 1)
+
+
+async def test_partial_eval_can_read_api_contract_from_workflow_checkpoint():
+    task_id = uuid.uuid4()
+
+    class FakeGraph:
+        async def aget_state(self, config):
+            assert config["configurable"]["thread_id"] == f"task-{task_id}"
+            return SimpleNamespace(
+                values={"api_contract": {"endpoints": [{"path": "/items"}]}}
+            )
+
+    runner = SimpleNamespace(graph=FakeGraph())
+    assert await _checkpoint_api_contract_present(runner, task_id) is True

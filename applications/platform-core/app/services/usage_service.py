@@ -1,13 +1,57 @@
+import asyncio
 import json
 import math
+from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
-
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from typing import TypeVar
 
 from app.models.tables import UsageLog
+from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+_SQLITE_WRITE_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+_T = TypeVar("_T")
+
+
+def is_sqlite_session(db: AsyncSession) -> bool:
+    bind = getattr(db, "bind", None)
+    return bool(bind is not None and bind.dialect.name == "sqlite")
+
+
+async def run_sqlite_write(
+    db: AsyncSession,
+    operation: Callable[[AsyncSession], Awaitable[_T]],
+) -> _T:
+    """Run a short SQLite write in its own serialized, retryable transaction."""
+    bind = db.bind
+    if bind is None or bind.dialect.name != "sqlite":
+        raise ValueError("run_sqlite_write requires a SQLite-bound session.")
+
+    url = str(bind.url)
+    loop = asyncio.get_running_loop()
+    lock = _SQLITE_WRITE_LOCKS.setdefault((id(loop), url), asyncio.Lock())
+    session_factory = async_sessionmaker(
+        bind=bind,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    delays = (0.1, 0.2, 0.4)
+
+    for attempt in range(len(delays) + 1):
+        try:
+            async with lock, session_factory() as write_db:
+                result = await operation(write_db)
+                await write_db.commit()
+                return result
+        except OperationalError as exc:
+            if "database is locked" not in str(exc).casefold() or attempt == len(delays):
+                raise
+            await asyncio.sleep(delays[attempt])
+
+    raise RuntimeError("SQLite write retry loop exited unexpectedly.")
 
 
 @lru_cache(maxsize=1)
@@ -59,17 +103,29 @@ async def record_usage(
         if cost_usd is not None
         else estimated_cost(model, input_tokens, output_tokens)
     )
-    row = UsageLog(
-        task_id=task_id,
-        role=role if role in {"ba", "dev", "qa"} else "dev",
-        model=model[:128],
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=input_tokens + output_tokens,
-        estimated_cost_usd=cost,
-        duration_ms=max(0, int(duration_ms)),
-        is_estimated=is_estimated,
-    )
+    values = {
+        "task_id": task_id,
+        "role": role if role in {"ba", "dev", "qa"} else "dev",
+        "model": model[:128],
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+        "estimated_cost_usd": cost,
+        "duration_ms": max(0, int(duration_ms)),
+        "is_estimated": is_estimated,
+    }
+    if is_sqlite_session(db):
+        return await run_sqlite_write(
+            db,
+            lambda writer: _add_usage_row(writer, UsageLog(**values)),
+        )
+    row = UsageLog(**values)
+    db.add(row)
+    await db.flush()
+    return row
+
+
+async def _add_usage_row(db: AsyncSession, row: UsageLog) -> UsageLog:
     db.add(row)
     await db.flush()
     return row

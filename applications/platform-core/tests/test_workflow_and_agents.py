@@ -340,7 +340,7 @@ async def test_sdlc_workflow_hitl_and_dev_test_loop(db_env):
     assert "QA feedback for this repair" in backend_prompts[1]
     assert "test_rejects_bad_token" in backend_prompts[1]
     assert "# repaired marker" in (source_dir / "app" / "main.py").read_text(encoding="utf-8")
-    assert (tmp_path / "workspace" / "lib" / "source" / "index.html").exists()
+    assert not (tmp_path / "workspace" / "lib" / "source" / "index.html").exists()
 
 
 def test_qa_error_hash_ignores_runtime_timestamp_and_memory_address():
@@ -369,7 +369,7 @@ def test_qa_error_hash_ignores_runtime_timestamp_and_memory_address():
     [
         (3, 2, "same failure", False, 2),
         (0, 1, "maximum", False, 1),
-        (3, 0, "PATCH_CORRECTION_FAILED", True, 1),
+        (3, 0, "PATCH_CORRECTION_FAILED", True, 2),
     ],
 )
 async def test_sdlc_workflow_stops_on_qa_limit_or_repeated_failure(
@@ -483,7 +483,7 @@ async def test_sdlc_workflow_stops_on_qa_limit_or_repeated_failure(
         assert final_state["dev_error"]["code"] == stop_reason
         assert final_state["escalated"] is True
         assert len(final_state.get("test_attempts", [])) == 0
-        assert correction_agents == ["dev_frontend"]
+        assert correction_agents == ["dev_backend"]
         assert len(backend.results) == 3
     else:
         assert final_state["test_status"] == TestStatus.FAIL.value

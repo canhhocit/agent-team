@@ -1,10 +1,9 @@
 import asyncio
 import json
+import logging
 import re
 import uuid
 from pathlib import Path
-
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import PermissionTier
 from app.models.tables import Task
@@ -21,6 +20,9 @@ from app.services.patch_service import (
 from app.services.repo_context import build_repo_context
 from app.services.workspace import ensure_project_workspace
 from app.workflow.state import SDLCState
+from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger(__name__)
 
 
 async def analyze_ba_clarifications(
@@ -115,44 +117,50 @@ def _parse_clarification_json(content: str) -> dict:
     return {}
 
 
-def should_generate_api_contract(state: SDLCState) -> bool:
-    if str(state.get("complexity", "MEDIUM")).upper() == "SMALL":
-        return False
+def _classify_dev_scope(state: SDLCState) -> str:
     goal = str(state.get("goal", "")).casefold()
-    srs = str(state.get("srs_document", "")).casefold()
     paths = [str(path).replace("\\", "/").casefold() for path in state.get("planned_files", [])]
 
-    def contains_term(text: str, term: str) -> bool:
-        return re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text) is not None
+    def contains_term(term: str) -> bool:
+        return re.search(rf"(?<!\w){re.escape(term)}(?!\w)", goal) is not None
 
-    backend = any(
-        contains_term(goal, term) or contains_term(srs, term)
-        for term in ("backend", "api", "endpoint", "server", "fastapi", "django", "flask", "service", "route")
-    ) or any(
-        any(part in path for part in ("/backend/", "/server/", "/api/"))
+    backend_terms = (
+        "backend", "back-end", "api", "endpoint", "server", "python",
+        "fastapi", "django", "flask", "spring boot",
+    )
+    frontend_terms = (
+        "frontend", "front-end", "web ui", "browser", "interface", "ui",
+        "html", "css", "react", "vue", "angular", "website",
+    )
+    frontend_technology_terms = ("javascript", "typescript", "node.js")
+    backend = any(contains_term(term) for term in backend_terms) or any(
+        any(part in f"/{path.strip('/')}/" for part in ("backend/", "server/", "api/"))
         or path.endswith(".py")
         for path in paths
     )
-    frontend = any(
-        contains_term(goal, term) or contains_term(srs, term)
-        for term in (
-            "frontend",
-            "front-end",
-            "web ui",
-            "browser",
-            "interface",
-            "ui",
-            "html",
-            "css",
-            "javascript",
-            "typescript",
-        )
-    ) or any(
-        any(part in path for part in ("/frontend/", "/web-ui/", "/static/", "/templates/"))
-        or Path(path).suffix in {".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte"}
+    frontend = any(contains_term(term) for term in frontend_terms) or any(
+        any(part in f"/{path.strip('/')}/" for part in ("frontend/", "web/", "web-ui/", "static/", "templates/"))
+        or Path(path).suffix in {".html", ".htm", ".css", ".jsx", ".tsx", ".vue", ".svelte"}
         for path in paths
     )
-    return backend and frontend
+    page_phrases = ("the page", "a page", "landing page", "web page", "page layout", "page design")
+    if not backend and (
+        any(contains_term(term) for term in frontend_technology_terms)
+        or any(Path(path).suffix in {".js", ".ts"} for path in paths)
+        or any(phrase in goal for phrase in page_phrases)
+    ):
+        frontend = True
+    if backend and frontend:
+        return "fullstack"
+    if frontend:
+        return "frontend"
+    return "backend"
+
+
+def should_generate_api_contract(state: SDLCState) -> bool:
+    if str(state.get("complexity", "MEDIUM")).upper() == "SMALL":
+        return False
+    return _classify_dev_scope(state) == "fullstack"
 
 
 def _validate_api_contract(value: dict) -> dict:
@@ -234,7 +242,8 @@ async def generate_api_contract(
     parsed = _parse_clarification_json(str(response.get("content", "")))
     contract = _validate_api_contract(parsed)
     if not contract["endpoints"]:
-        raise ValueError("API contract generation returned no endpoints for a cross-layer task.")
+        logger.info("Skipping empty API contract for task %s.", task_id)
+        return {}
     return contract
 
 
@@ -459,6 +468,30 @@ def _validate_disjoint_dev_outputs(
             "DEV agents returned changes for overlapping files: "
             + ", ".join(duplicate_paths)
         )
+    ui_directories = {"web", "web-ui", "static", "templates", "frontend"}
+    ui_extensions = {".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx"}
+    backend_non_ui_extensions = {".html", ".htm", ".css"}
+
+    def normalized_parts(path: str) -> tuple[list[str], str]:
+        normalized = path.replace("\\", "/").casefold()
+        return normalized.split("/"), Path(normalized).suffix
+
+    backend_ui_paths = []
+    for path in backend_paths:
+        parts, suffix = normalized_parts(path)
+        if ui_directories.intersection(parts) or suffix in backend_non_ui_extensions:
+            backend_ui_paths.append(path)
+    frontend_non_ui_paths = []
+    for path in frontend_paths:
+        parts, suffix = normalized_parts(path)
+        if not ui_directories.intersection(parts) and suffix not in ui_extensions:
+            frontend_non_ui_paths.append(path)
+    if backend_ui_paths or frontend_non_ui_paths:
+        invalid_paths = sorted(backend_ui_paths + frontend_non_ui_paths)
+        raise ValueError(
+            "DEV agents returned files outside their assigned ownership: "
+            + ", ".join(invalid_paths)
+        )
 
 
 async def run_ba_team(state: SDLCState, runtime: AgentRuntime, db: AsyncSession) -> dict:
@@ -595,11 +628,24 @@ async def run_dev_team(
     db: AsyncSession,
     db_factory=None,
 ) -> dict:
-    """Phase 8: DEV Team scales from 1 agent (SMALL) to 4 agents (LARGE)."""
+    """Run one scoped DEV agent or the backend/frontend pair for full-stack work."""
     pid = uuid.UUID(state["project_id"])
     tid = uuid.UUID(state["task_id"])
     wid = uuid.UUID(state["workflow_run_id"])
     complexity = state.get("complexity", "MEDIUM")
+    dev_scope = _classify_dev_scope(state)
+    single_html_frontend = (
+        complexity == "SMALL"
+        and dev_scope == "frontend"
+        and not any(
+            term in str(state.get("goal", "")).casefold()
+            for term in ("typescript", "javascript", "node.js")
+        )
+        and not any(
+            Path(str(path)).suffix.casefold() in {".js", ".jsx", ".ts", ".tsx"}
+            for path in state.get("planned_files", [])
+        )
+    )
 
     await runtime.require_permission(
         db,
@@ -645,9 +691,9 @@ async def run_dev_team(
     api_contract_section = _api_contract_prompt_section(state.get("api_contract"))
     arch_summary = ""
     be_summary = ""
-    review_notes = "Skipped for SMALL task"
+    review_notes = "Skipped for task scope/size"
 
-    if complexity == "SMALL":
+    if single_html_frontend:
         fe = await runtime.run_agent(
             db, agent_code="dev_frontend", project_id=pid, task_id=tid, workflow_run_id=wid,
             prompt=(
@@ -657,13 +703,18 @@ async def run_dev_team(
             ),
         )
     else:
-        arch = await runtime.run_agent(
-            db, agent_code="dev_architect", project_id=pid, task_id=tid, workflow_run_id=wid,
-            prompt=f"Design architecture for:\n{spec_ctx}{repo_context_section}{bugs_context}",
-        )
-        await db.commit()
-        arch_summary = arch["content"][:1000]
-        stack_context = f"{state['goal']}\n{arch['content']}".lower()
+        if dev_scope == "fullstack" and complexity != "SMALL":
+            arch = await runtime.run_agent(
+                db, agent_code="dev_architect", project_id=pid, task_id=tid, workflow_run_id=wid,
+                prompt=f"Design architecture for:\n{spec_ctx}{repo_context_section}{bugs_context}",
+            )
+            await db.commit()
+            arch_summary = arch["content"][:1000]
+            implementation_context = arch["content"]
+        else:
+            implementation_context = spec_ctx
+
+        stack_context = f"{state['goal']}\n{implementation_context}".lower()
         test_guidance = ""
         if "fastapi" in stack_context:
             test_guidance = (
@@ -672,31 +723,49 @@ async def run_dev_team(
                 "FastAPI test image, and include pytest tests under tests/test_*.py."
             )
         backend_prompt = (
-            f"Implement the backend on branch {branch} based on:\n{arch['content']}"
+            f"Implement the backend on branch {branch} based on:\n{implementation_context}"
             f"{repo_context_section}{api_contract_section}{bugs_context}{patch_guidance}\n"
-            "Return each complete source or test file as a fenced block in this exact format:\n"
+            "You own backend/API/server code and server-side tests only. Do not edit UI assets "
+            "or frontend directories. Return each complete source or test file as a fenced block "
+            "in this exact format:\n"
             "```file path=relative/path\nfile contents\n```\n"
             f"Use only paths inside the project source directory. Include tests when appropriate.{test_guidance}"
         )
         frontend_prompt = (
-            f"Implement the frontend on branch {branch} based on:\n{arch['content']}"
+            f"Implement the frontend on branch {branch} based on:\n{implementation_context}"
             f"{repo_context_section}{api_contract_section}{bugs_context}{patch_guidance}\n"
-            "Return each complete frontend source or test file as a fenced block in this exact format:\n"
+            "You own UI code only: web/, static/, templates/, frontend/, and UI .html, .css, "
+            ".js, or .ts files. Do not edit backend/API/server code or server-side tests. "
+            "Return each complete source or test file as a fenced block in this exact format:\n"
             "```file path=relative/path\nfile contents\n```\n"
             "Use only paths inside the project source directory."
         )
-        be, fe = await _run_parallel_dev_agents(
-            runtime,
-            db,
-            db_factory=db_factory,
-            project_id=pid,
-            task_id=tid,
-            workflow_run_id=wid,
-            backend_prompt=backend_prompt,
-            frontend_prompt=frontend_prompt,
-        )
-        be_summary = be["content"][:600]
-        if complexity == "LARGE":
+        if dev_scope == "backend":
+            be = await runtime.run_agent(
+                db, agent_code="dev_backend", project_id=pid, task_id=tid,
+                workflow_run_id=wid, prompt=backend_prompt,
+            )
+            be_summary = be["content"][:600]
+            fe = {"content": ""}
+        elif dev_scope == "frontend":
+            fe = await runtime.run_agent(
+                db, agent_code="dev_frontend", project_id=pid, task_id=tid,
+                workflow_run_id=wid, prompt=frontend_prompt,
+            )
+            be = {"content": ""}
+        else:
+            be, fe = await _run_parallel_dev_agents(
+                runtime,
+                db,
+                db_factory=db_factory,
+                project_id=pid,
+                task_id=tid,
+                workflow_run_id=wid,
+                backend_prompt=backend_prompt,
+                frontend_prompt=frontend_prompt,
+            )
+            be_summary = be["content"][:600]
+        if dev_scope == "fullstack" and complexity == "LARGE":
             rev = await runtime.run_agent(
                 db, agent_code="dev_code_reviewer", project_id=pid, task_id=tid, workflow_run_id=wid,
                 prompt=f"Review implementation:\nBackend: {be_summary}\nFrontend: {fe['content'][:800]}",
@@ -707,11 +776,15 @@ async def run_dev_team(
     frontend_files: dict[str, str] = {}
     backend_patches: list[SearchReplacePatch] = []
     frontend_patches: list[SearchReplacePatch] = []
-    if complexity == "SMALL":
+    if single_html_frontend:
         frontend_files, frontend_patches = _extract_dev_outputs(
             fe["content"],
             allow_html=True,
         )
+    elif dev_scope == "backend":
+        backend_files, backend_patches = _extract_dev_outputs(be["content"])
+    elif dev_scope == "frontend":
+        frontend_files, frontend_patches = _extract_dev_outputs(fe["content"])
     else:
         backend_files, backend_patches = _extract_dev_outputs(be["content"])
         frontend_files, frontend_patches = _extract_dev_outputs(
@@ -720,7 +793,7 @@ async def run_dev_team(
         )
 
     def collect_output_files() -> dict[str, str]:
-        if complexity != "SMALL":
+        if dev_scope == "fullstack":
             _validate_disjoint_dev_outputs(
                 backend_files,
                 backend_patches,
@@ -728,7 +801,7 @@ async def run_dev_team(
                 frontend_patches,
             )
             return {**backend_files, **frontend_files}
-        return dict(frontend_files)
+        return dict(backend_files if dev_scope == "backend" else frontend_files)
 
     def collect_patches() -> list[SearchReplacePatch]:
         return [*backend_patches, *frontend_patches]
