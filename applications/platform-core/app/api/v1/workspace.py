@@ -1,7 +1,8 @@
 from datetime import datetime, timezone
 from pathlib import Path
+
 from fastapi import APIRouter, HTTPException, Query, status
-from fastapi.responses import PlainTextResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 
 from app.core.config import get_settings
 
@@ -20,6 +21,25 @@ def _resolve_project_dir(project_code: str) -> Path:
     if not project_dir.exists():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found")
     return project_dir
+
+
+@router.get("/{project_code}/artifact")
+async def read_workspace_artifact(
+    project_code: str,
+    path: str = Query(..., min_length=1),
+) -> FileResponse:
+    project_dir = _resolve_project_dir(project_code)
+    target = (project_dir / path).resolve()
+    media_types = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+    }
+    media_type = media_types.get(target.suffix.lower())
+    if not target.is_relative_to(project_dir) or not target.is_file() or media_type is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+    return FileResponse(target, media_type=media_type)
 
 
 @router.get("/{project_code}/files")

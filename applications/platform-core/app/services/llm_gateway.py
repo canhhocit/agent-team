@@ -24,6 +24,7 @@ logger = structlog.get_logger(__name__)
 
 # Global concurrency cap for parallel LLM API calls on 16GB RAM host
 _llm_semaphore: asyncio.Semaphore | None = None
+NINEROUTER_READ_TIMEOUT_SECONDS = 300.0
 
 
 def get_llm_semaphore() -> asyncio.Semaphore:
@@ -46,6 +47,12 @@ class LLMGatewayError(RuntimeError):
 
 
 DIRECT_ALIAS_MAP: dict[str, dict[str, str]] = {
+    "ninerouter": {
+        "ba-qwen": "gr/qwen/qwen3.8-27b",
+        "dev-gpt-120b": "gr/openai/gpt-oss-120b",
+        "test-gpt-20b": "gr/openai/gpt-oss-20b",
+        "fast-model": "gr/openai/gpt-oss-20b",
+    },
     "groq": {
         "ba-qwen": "llama-3.3-70b-versatile",
         "dev-gpt-120b": "openai/gpt-oss-120b",
@@ -76,7 +83,8 @@ class LLMGatewayClient:
     def _resolve_direct_provider(self, settings, candidate: str) -> tuple[str, str, str, str] | None:
         if settings.ninerouter_api_base:
             if settings.ninerouter_api_key:
-                return ("ninerouter", settings.ninerouter_api_base.rstrip("/"), settings.ninerouter_api_key, candidate)
+                model = DIRECT_ALIAS_MAP["ninerouter"].get(candidate, candidate)
+                return ("ninerouter", settings.ninerouter_api_base.rstrip("/"), settings.ninerouter_api_key, model)
             logger.debug(
                 "llm_provider_skipped_missing_credentials",
                 provider="ninerouter",
@@ -246,6 +254,7 @@ class LLMGatewayClient:
                                         "model": candidate,
                                         "messages": messages,
                                         "temperature": temperature,
+                                        "stream": False,
                                         **({"max_tokens": max_tokens} if max_tokens is not None else {}),
                                     },
                                 )
@@ -264,7 +273,16 @@ class LLMGatewayClient:
                         async with httpx.AsyncClient(
                             base_url=base_url,
                             headers={"Authorization": f"Bearer {api_key}"},
-                            timeout=120.0,
+                            timeout=(
+                                httpx.Timeout(
+                                    connect=15.0,
+                                    read=NINEROUTER_READ_TIMEOUT_SECONDS,
+                                    write=30.0,
+                                    pool=15.0,
+                                )
+                                if provider_used == "ninerouter"
+                                else 120.0
+                            ),
                             transport=self._transport,
                         ) as client:
                             resp = await self._post_with_rate_limit_retry(
@@ -274,6 +292,7 @@ class LLMGatewayClient:
                                     "model": mapped_model,
                                     "messages": messages,
                                     "temperature": temperature,
+                                    "stream": False,
                                     **({"max_tokens": max_tokens} if max_tokens is not None else {}),
                                 },
                             )
@@ -353,6 +372,7 @@ class LLMGatewayClient:
                 else:
                     await persist_usage(db)
                 return {
+                    "provider": provider_used,
                     "model_used": model_used,
                     "content": content,
                     "prompt_tokens": prompt_tokens,

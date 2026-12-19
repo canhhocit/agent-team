@@ -2,8 +2,9 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from app.models.enums import AutonomyMode
 from pydantic import BaseModel, ConfigDict, Field
+
+from app.models.enums import AutonomyMode
 
 
 class ProjectCreate(BaseModel):
@@ -19,6 +20,11 @@ class ProjectCreate(BaseModel):
 
 class ProjectModeUpdate(BaseModel):
     autonomy_mode: AutonomyMode
+    actor_id: str = "system"
+
+
+class ProjectGitRepositoryUpdate(BaseModel):
+    git_repo_url: str | None = Field(default=None, max_length=512)
     actor_id: str = "system"
 
 
@@ -67,6 +73,7 @@ class TaskOut(BaseModel):
     base_commit_sha: str | None = None
     api_contract_json: dict | None = None
     qa_profiles_json: dict | None = None
+    git_delivery_json: dict | None = None
     autonomy_mode_override: str | None
     assigned_team: str | None
     retry_count: int

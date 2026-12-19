@@ -2,13 +2,14 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
-from app.workflow import teams
-from app.services import external_docs
-from app.workflow import graph as graph_module
-from app.workflow.graph import build_sdlc_graph
-from app.workflow.teams import _parse_clarification_json
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
+
+from app.services import external_docs
+from app.workflow import graph as graph_module
+from app.workflow import teams
+from app.workflow.graph import build_sdlc_graph
+from app.workflow.teams import _parse_clarification_json
 
 
 class FakeDatabase:
@@ -22,6 +23,11 @@ class FakeDatabase:
         return None
 
     async def commit(self):
+        return None
+
+    async def get(self, model, item_id):
+        if model.__name__ == "Project":
+            return SimpleNamespace(git_repo_url=None)
         return None
 
 
@@ -311,7 +317,7 @@ async def test_clarification_answer_resumes_to_srs_and_respects_autonomy(
     config = {"configurable": {"thread_id": f"clarify-{mode}"}}
     initial = {
         "task_id": "task-1",
-        "project_id": "project-1",
+        "project_id": "00000000-0000-0000-0000-000000000001",
         "project_code": "project",
         "workflow_run_id": "workflow-1",
         "autonomy_mode": mode,
@@ -389,7 +395,7 @@ async def test_clarification_supports_two_answer_rounds(monkeypatch):
     config = {"configurable": {"thread_id": "two-clarification-rounds"}}
     state = {
         "task_id": "task-2",
-        "project_id": "project-2",
+        "project_id": "00000000-0000-0000-0000-000000000002",
         "project_code": "project",
         "workflow_run_id": "workflow-2",
         "autonomy_mode": "A",

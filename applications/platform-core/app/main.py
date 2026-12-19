@@ -3,6 +3,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import structlog
+from fastapi import Depends, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import inspect, text
+
 from app.api.v1 import (
     agents,
     approvals,
@@ -26,11 +32,6 @@ from app.db.session import engine
 from app.models.tables import Epic, EpicSubtask
 from app.services.cleanup_service import CleanupService
 from app.services.workflow_runner import WorkflowRunner
-from fastapi import Depends, FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-from sqlalchemy import inspect, text
 
 logger = structlog.get_logger(__name__)
 
@@ -87,6 +88,7 @@ async def lifespan(app: FastAPI):
                     "qa_summary": "TEXT",
                     "qa_profiles_json": "JSON",
                     "browser_qa_json": "JSON",
+                    "git_delivery_json": "JSON",
                     "epic_id": "UUID REFERENCES epics(id) ON DELETE SET NULL",
                     "epic_seq_order": "INTEGER",
                     "max_tokens_override": "INTEGER",

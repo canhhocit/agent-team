@@ -1,8 +1,8 @@
 import asyncio
 import json
 import os
-import signal
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 from typing import Any, Self
@@ -10,6 +10,7 @@ from urllib.parse import urljoin
 
 import httpx
 import structlog
+
 from app.services.mcp_security import validate_stdio_command
 from app.services.url_security import (
     PublicURLValidationError,
@@ -111,7 +112,17 @@ class MCPClient:
         read_only = bool((tool.get("annotations") or {}).get("readOnlyHint", False))
         browser_observation = readonly_browser and any(
             token in name.casefold()
-            for token in ("navigate", "snapshot", "console", "network", "page_error", "pageerror")
+            for token in (
+                "navigate",
+                "snapshot",
+                "console",
+                "network",
+                "page_error",
+                "pageerror",
+                "resize",
+                "screenshot",
+                "evaluate",
+            )
         )
         if not cleanup and not read_only and not browser_observation and (
             self.trust_level == "read_only" or autonomy_mode.upper() != "A"

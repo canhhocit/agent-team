@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+
 from app.core.config import Settings
 from app.services import browser_qa_runner as browser_module
 from app.services.browser_qa_runner import BrowserQARunner
@@ -13,6 +14,18 @@ TOOLS = [
         "inputSchema": {"properties": {"url": {}}, "required": ["url"]},
     },
     {"name": "browser_snapshot", "inputSchema": {"properties": {}}},
+    {
+        "name": "browser_resize",
+        "inputSchema": {
+            "properties": {"width": {}, "height": {}},
+            "required": ["width", "height"],
+        },
+    },
+    {
+        "name": "browser_evaluate",
+        "inputSchema": {"properties": {"function": {}}, "required": ["function"]},
+    },
+    {"name": "browser_screenshot", "inputSchema": {"properties": {}}},
     {"name": "browser_console_messages", "inputSchema": {"properties": {}}},
     {"name": "browser_page_errors", "inputSchema": {"properties": {}}},
     {"name": "browser_network_requests", "inputSchema": {"properties": {}}},
@@ -41,6 +54,7 @@ class FakeClient:
         self.environment = kwargs["environment"]
         self.closed = False
         self.calls = []
+        self.current_width = 1280
         self.__class__.instances.append(self)
 
     async def __aenter__(self):
@@ -60,6 +74,40 @@ class FakeClient:
             await asyncio.Event().wait()
         if name == self.fail_tool_name:
             raise RuntimeError("Browser action failed")
+        if name == "browser_resize":
+            self.current_width = arguments["width"]
+            return {}
+        if name in self.responses:
+            response = self.responses[name]
+            if name == "browser_evaluate":
+                response["structuredContent"]["metrics"]["viewport_width"] = self.current_width
+            return response
+        if name == "browser_evaluate":
+            return {
+                "structuredContent": {
+                    "metrics": {
+                        "viewport_width": self.current_width,
+                        "client_width": self.current_width,
+                        "document_width": self.current_width,
+                        "horizontal_overflow": False,
+                        "broken_anchors": [],
+                        "menu_toggle": True,
+                    }
+                }
+            }
+        if name == "browser_screenshot":
+            return {
+                "content": [
+                    {
+                        "type": "image",
+                        "mimeType": "image/png",
+                        "data": (
+                            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/"
+                            "x8AAwMCAO+jdf8AAAAASUVORK5CYII="
+                        ),
+                    }
+                ]
+            }
         return self.responses.get(name, {})
 
 
@@ -105,7 +153,8 @@ async def test_browser_qa_runs_only_for_enabled_qa_mcp_capability(monkeypatch):
         project_id="project-id",
         autonomy_mode="B",
     )
-    assert result is None
+    assert result["status"] == "UNVERIFIED"
+    assert "capability is enabled" in result["summary"]
     assert FakeClient.instances == []
 
     result = await _runner().run(
@@ -117,6 +166,16 @@ async def test_browser_qa_runs_only_for_enabled_qa_mcp_capability(monkeypatch):
     assert result["status"] == "PASS"
     client = FakeClient.instances[-1]
     assert client.closed is True
+    assert [
+        arguments["width"]
+        for name, arguments, _ in client.calls
+        if name == "browser_resize"
+    ] == [320, 768, 1280]
+    assert all(
+        kwargs["readonly_browser"]
+        for name, _, kwargs in client.calls
+        if name in {"browser_resize", "browser_evaluate", "browser_screenshot"}
+    )
     assert client.environment == {
         "PLAYWRIGHT_TEST_TOKEN": "allowed-token",
         "PLAYWRIGHT_BROWSER_CHANNEL": "chrome",
@@ -151,6 +210,71 @@ async def test_browser_qa_collects_console_page_and_network_errors(monkeypatch):
     assert result["page_errors"] == ["Uncaught TypeError"]
     assert result["failed_network_requests"] == ["HTTP 503 http://127.0.0.1/api/data"]
     assert FakeClient.instances[-1].closed is True
+
+
+async def test_browser_qa_fails_on_layout_overflow(monkeypatch):
+    monkeypatch.setenv("PLAYWRIGHT_TEST_TOKEN", "allowed-token")
+    FakeClient.instances = []
+    FakeClient.responses = {
+        "browser_snapshot": {"content": [{"type": "text", "text": "page content"}]},
+        "browser_evaluate": {
+            "structuredContent": {
+                "metrics": {
+                    "viewport_width": 320,
+                    "client_width": 320,
+                    "document_width": 400,
+                    "horizontal_overflow": True,
+                    "broken_anchors": [],
+                    "menu_toggle": True,
+                }
+            }
+        },
+    }
+    try:
+        result = await _runner().run(
+            object(),
+            SimpleNamespace(capabilities=FakeCapabilityResolver(_capability())),
+            project_id="project-id",
+            autonomy_mode="B",
+        )
+        assert result["status"] == "FAIL"
+        assert len(result["layout_errors"]) == 3
+    finally:
+        FakeClient.responses = {}
+
+
+async def test_browser_qa_saves_viewport_screenshots_inside_project_workspace(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("PLAYWRIGHT_TEST_TOKEN", "allowed-token")
+    project_source = tmp_path / "workspace" / "test-project" / "source"
+    project_source.mkdir(parents=True)
+    runner = BrowserQARunner(
+        Settings(
+            _env_file=None,
+            workspace_root=tmp_path / "workspace",
+            browser_qa_base_url="http://127.0.0.1:8000/",
+            browser_qa_browser_channel="chrome",
+        ),
+        client_factory=FakeClient,
+        browser_probe=lambda channel: True,
+    )
+    FakeClient.instances = []
+    FakeClient.responses = {}
+    result = await runner.run(
+        object(),
+        SimpleNamespace(capabilities=FakeCapabilityResolver(_capability())),
+        project_id="project-id",
+        project_code="test-project",
+        autonomy_mode="B",
+    )
+    assert result["status"] == "PASS"
+    assert [item["width"] for item in result["screenshots"]] == [320, 768, 1280]
+    for item in result["screenshots"]:
+        artifact = project_source.parent / item["path"]
+        assert artifact.is_file()
+        assert artifact.stat().st_size > 0
 
 
 async def test_browser_qa_returns_unverified_when_browser_is_missing():

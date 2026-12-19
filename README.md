@@ -188,7 +188,7 @@ Lần đầu chạy, script ưu tiên `uv` nếu có; nếu không sẽ dùng `p
 | OpenAPI / Swagger | `http://127.0.0.1:8000/docs` |
 | Health check | `http://127.0.0.1:8000/health` |
 
-Khi giao diện yêu cầu token, nhập giá trị `INTERNAL_API_TOKEN` trong `.env`.
+Lite trên localhost không hỏi token cho trình duyệt cùng origin. Compose hoặc truy cập không thuộc loopback vẫn cần `INTERNAL_API_TOKEN` trong `.env`.
 
 ## Các chế độ chạy
 

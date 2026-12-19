@@ -2,7 +2,6 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from app.db.base import Base
 from sqlalchemy import (
     JSON,
     BigInteger,
@@ -20,6 +19,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
 
 JSONVariant = JSON().with_variant(JSONB(), "postgresql")
 
@@ -143,6 +144,7 @@ class Task(Base):
     qa_summary: Mapped[str | None] = mapped_column(Text)
     qa_profiles_json: Mapped[dict | None] = mapped_column(JSONVariant)
     browser_qa_json: Mapped[dict | None] = mapped_column(JSONVariant)
+    git_delivery_json: Mapped[dict | None] = mapped_column(JSONVariant)
     autonomy_mode_override: Mapped[str | None] = mapped_column(String(8))
     assigned_team: Mapped[str | None] = mapped_column(String(32))
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

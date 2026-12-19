@@ -1,9 +1,12 @@
 import os
 from pathlib import Path
-from fastapi import APIRouter
+
+from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
 
 from app.core.config import get_settings
+from app.core.security import is_local_lite_browser_request
+from app.services.settings_service import is_loopback_host
 
 router = APIRouter(tags=["env-config"])
 public_setup_router = APIRouter(tags=["setup"])
@@ -16,6 +19,7 @@ ENV_FIELDS = [
     {"key": "NINEROUTER_API_BASE", "group": "llm", "label": "NineRouter Base URL", "secret": False, "placeholder": "https://..."},
     {"key": "NINEROUTER_API_KEY", "group": "llm", "label": "NineRouter API Key", "secret": True, "placeholder": "nr-..."},
     {"key": "LITELLM_URL", "group": "llm", "label": "LiteLLM URL (trống = gọi thẳng provider)", "secret": False, "placeholder": "http://localhost:4000"},
+    {"key": "LITELLM_MASTER_KEY", "group": "llm", "label": "LiteLLM Master Key", "secret": True, "placeholder": "sk-..."},
     {"key": "TELEGRAM_BOT_TOKEN", "group": "telegram", "label": "Telegram Bot Token", "secret": True, "placeholder": "123456:ABC-..."},
     {"key": "TELEGRAM_ALLOWED_USER_IDS", "group": "telegram", "label": "Telegram User IDs (cách nhau dấu phẩy)", "secret": False, "placeholder": "7370342275"},
     {"key": "INTERNAL_API_TOKEN", "group": "platform", "label": "Web / Internal API Token", "secret": True, "placeholder": "change_me_internal_api_token"},
@@ -48,6 +52,15 @@ def _parse_env_file(path: Path) -> dict[str, str]:
         k, v = line.split("=", 1)
         values[k.strip()] = v.strip()
     return values
+
+
+def _require_local_config_request(request: Request) -> None:
+    host = request.client.host if request.client else None
+    if not is_loopback_host(host):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Environment configuration is available only from the local machine.",
+        )
 
 
 def _write_env_file(path: Path, updates: dict[str, str]) -> None:
@@ -86,7 +99,7 @@ class EnvUpdateIn(BaseModel):
 
 
 @public_setup_router.get("/setup/status")
-async def get_setup_status() -> dict:
+async def get_setup_status(request: Request) -> dict:
     env_path = _resolve_env_path()
     settings = get_settings()
     using_default = settings.internal_api_token == "change_me_internal_api_token"
@@ -104,6 +117,7 @@ async def get_setup_status() -> dict:
         "env_path": str(env_path),
         "using_default_token": using_default,
         "default_token": None,
+        "auth_required": not is_local_lite_browser_request(request),
         "lite_mode": settings.database_url.startswith("sqlite"),
         "has_llm_key": has_llm,
         "has_telegram": bool(settings.telegram_bot_token and settings.telegram_allowed_user_ids),
@@ -111,7 +125,8 @@ async def get_setup_status() -> dict:
 
 
 @router.get("/env")
-async def get_env_config() -> dict:
+async def get_env_config(request: Request) -> dict:
+    _require_local_config_request(request)
     env_path = _resolve_env_path()
     file_vals = _parse_env_file(env_path)
     items = []
@@ -129,7 +144,8 @@ async def get_env_config() -> dict:
 
 
 @router.put("/env")
-async def update_env_config(payload: EnvUpdateIn) -> dict:
+async def update_env_config(payload: EnvUpdateIn, request: Request) -> dict:
+    _require_local_config_request(request)
     env_path = _resolve_env_path()
     current = _parse_env_file(env_path)
     updates: dict[str, str] = {}

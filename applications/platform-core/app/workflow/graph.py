@@ -1,14 +1,29 @@
+import asyncio
 import hashlib
 import re
+import uuid
 from typing import Any
 
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
+
 from app.core.config import get_settings
+from app.models.enums import PermissionTier
+from app.models.tables import Project
 from app.services.agent_runtime import AgentRuntime
+from app.services.audit import record_audit_log
 from app.services.browser_qa_runner import BrowserQARunner
 from app.services.execution_broker import (
+    PROJECT_CODE_PATTERN,
     ExecutionBroker,
     TestExecutionBackend,
     TestStatus,
+)
+from app.services.git_manager import (
+    GitPolicyError,
+    GitWorkspaceManager,
+    normalize_github_repository_url,
 )
 from app.services.local_qa_runner import LocalSubprocessQARunner
 from app.workflow.state import SDLCState
@@ -20,9 +35,6 @@ from app.workflow.teams import (
     run_test_team,
     should_generate_api_contract,
 )
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
 
 QA_FEEDBACK_LIMIT = 1800
 FRONTEND_SUFFIXES = {".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte"}
@@ -208,7 +220,6 @@ def build_sdlc_graph(
                 f"Planned files: {', '.join(state.get('planned_files', [])) or 'not specified'}."
             ),
         }
-
     def route_after_ba_finalize(state: SDLCState) -> str:
         if state.get("plan_only", False):
             return "plan_completed"
@@ -292,7 +303,8 @@ def build_sdlc_graph(
                         f"{attempt.get('logs', '')}\n"
                         f"Console errors: {browser_result['console_errors']}\n"
                         f"Page errors: {browser_result['page_errors']}\n"
-                        f"Failed network requests: {browser_result['failed_network_requests']}"
+                        f"Failed network requests: {browser_result['failed_network_requests']}\n"
+                        f"Layout errors: {browser_result.get('layout_errors', [])}"
                     )[:1800]
                     res["browser_qa"] = browser_result
                     res["test_report"] = (
@@ -368,13 +380,205 @@ def build_sdlc_graph(
         test_status = state.get("test_status", TestStatus.UNVERIFIED.value)
         if test_status != TestStatus.FAIL.value:
             if test_status == TestStatus.PASS.value:
-                return "final_report"
+                return "git_delivery_prepare"
             return "escalate_human"
         if not state.get("qa_retry_allowed", False):
             return "escalate_human"
         return "dev_implementation"
 
+    async def prepare_git_delivery_node(state: SDLCState) -> dict:
+        if state.get("plan_only"):
+            return {
+                "git_repo_url": "",
+                "git_delivery": {
+                    "status": "SKIPPED",
+                    "summary": "Plan-only tasks do not publish code.",
+                },
+            }
+        async with db_factory() as db:
+            project = await db.get(Project, uuid.UUID(state["project_id"]))
+            if project is None:
+                return {
+                    "git_delivery": {
+                        "status": "FAILED",
+                        "summary": "Project is missing; GitHub delivery cannot continue.",
+                    }
+                }
+            if not project.git_repo_url:
+                return {
+                    "git_repo_url": "",
+                    "git_delivery": {
+                        "status": "SKIPPED",
+                        "summary": "No GitHub repository is linked to this project.",
+                    },
+                }
+            try:
+                repository_url = normalize_github_repository_url(project.git_repo_url)
+            except ValueError as exc:
+                return {
+                    "git_delivery": {
+                        "status": "FAILED",
+                        "summary": f"Configured GitHub repository is invalid: {exc}",
+                    }
+                }
+            if repository_url is None:
+                return {
+                    "git_repo_url": "",
+                    "git_delivery": {
+                        "status": "SKIPPED",
+                        "summary": "No GitHub repository is linked to this project.",
+                    },
+                }
+            return {
+                "git_repo_url": repository_url,
+                "git_delivery": {
+                    "status": "READY",
+                    "summary": "QA passed; GitHub delivery is ready.",
+                },
+            }
+
+    def route_after_git_delivery_prepare(state: SDLCState) -> str:
+        delivery_status = state.get("git_delivery", {}).get("status")
+        if delivery_status == "SKIPPED":
+            return "final_report"
+        if delivery_status == "FAILED":
+            return "escalate_human"
+        return "git_push_approval_gate"
+
+    async def git_push_approval_node(state: SDLCState) -> dict:
+        return await request_approval(
+            state,
+            action_type="GIT_PUSH_APPROVAL",
+            requested_by_agent="git_delivery",
+            modes={"A"},
+            details={
+                "git_branch": state.get("git_branch", ""),
+                "git_repo_url": state.get("git_repo_url", ""),
+            },
+        )
+
+    def route_after_git_push_approval(state: SDLCState) -> str:
+        if str(state.get("approval_decision", "")).upper() != "APPROVED":
+            return "escalate_human"
+        return "github_publish"
+
+    async def github_publish_node(state: SDLCState) -> dict:
+        project_id = uuid.UUID(state["project_id"])
+        project_code = state["project_code"]
+        branch = state.get("git_branch", "")
+        repository_url = state.get("git_repo_url", "")
+        failure_summary = None
+
+        async with db_factory() as db:
+            project = await db.get(Project, project_id)
+            if project is None:
+                failure_summary = "Project is missing; GitHub delivery cannot continue."
+            elif normalize_github_repository_url(project.git_repo_url) != repository_url:
+                failure_summary = "The linked GitHub repository changed after delivery approval."
+            elif not PROJECT_CODE_PATTERN.fullmatch(project_code):
+                failure_summary = "Project code is invalid; GitHub delivery was refused."
+            else:
+                source_dir = (
+                    get_settings().workspace_root.resolve() / project_code / "source"
+                ).resolve()
+                workspace_root = get_settings().workspace_root.resolve()
+                if (
+                    source_dir == workspace_root
+                    or not source_dir.is_relative_to(workspace_root)
+                    or not source_dir.is_dir()
+                ):
+                    failure_summary = "Project source directory is unavailable."
+                else:
+                    try:
+                        await runtime.require_permission(
+                            db,
+                            agent_code="dev_lead",
+                            required_tier=PermissionTier.GIT_PUSH,
+                        )
+                        published = await asyncio.to_thread(
+                            GitWorkspaceManager(source_dir).push_task_branch,
+                            repository_url=repository_url,
+                            branch_name=branch,
+                            autonomy_mode=state.get("autonomy_mode", "A"),
+                            approval_granted=(
+                                str(state.get("approval_decision", "")).upper() == "APPROVED"
+                            ),
+                        )
+                        summary = (
+                            f"Pushed {published['branch']} to "
+                            f"github.com/{published['repository']}."
+                        )
+                        await record_audit_log(
+                            db,
+                            actor_type="SYSTEM",
+                            actor_id="git_delivery",
+                            project_id=project_id,
+                            action="TASK_GITHUB_BRANCH_PUSHED",
+                            target_resource=f"task:{state['task_id']}",
+                            details={
+                                "repository": published["repository"],
+                                "branch": published["branch"],
+                            },
+                        )
+                        await db.commit()
+                        await runtime.publish_event(
+                            {
+                                "type": "EXECUTION_LOG",
+                                "task_id": state["task_id"],
+                                "project_code": project_code,
+                                "agent_code": "git_delivery",
+                                "status": "PUSHED",
+                                "message": summary,
+                            }
+                        )
+                        return {
+                            "git_delivery": {
+                                "status": "PUSHED",
+                                "summary": summary,
+                                "repository": published["repository"],
+                                "branch": published["branch"],
+                            }
+                        }
+                    except (GitPolicyError, RuntimeError, ValueError, OSError) as exc:
+                        failure_summary = str(exc)[:500]
+
+        summary = failure_summary or "GitHub push failed for an unknown reason."
+        await runtime.publish_event(
+            {
+                "type": "EXECUTION_LOG",
+                "task_id": state["task_id"],
+                "project_code": project_code,
+                "agent_code": "git_delivery",
+                "status": "FAILED",
+                "message": summary[:240],
+            }
+        )
+        return {
+            "git_delivery": {
+                "status": "FAILED",
+                "summary": summary,
+                "repository": repository_url,
+                "branch": branch,
+            }
+        }
+
+    def route_after_github_publish(state: SDLCState) -> str:
+        return (
+            "final_report"
+            if state.get("git_delivery", {}).get("status") == "PUSHED"
+            else "escalate_human"
+        )
+
     async def escalate_node(state: SDLCState) -> dict:
+        delivery = state.get("git_delivery") or {}
+        if delivery.get("status") == "FAILED":
+            return {
+                "escalated": True,
+                "final_report": (
+                    f"Task {state['task_id']} passed QA, but GitHub delivery failed: "
+                    f"{delivery.get('summary', 'Human intervention is required.')}"
+                ),
+            }
         dev_error = state.get("dev_error")
         if dev_error:
             return {
@@ -421,6 +625,8 @@ def build_sdlc_graph(
                 f"QA ({state.get('test_status', 'UNVERIFIED')}, {len(state.get('test_attempts', []))} attempt(s)): "
                 f"{state.get('test_report', '')[:400]}\n"
                 f"Browser QA: {state.get('browser_qa', {}).get('summary', 'not requested')}"
+                f"\nGitHub delivery: "
+                f"{state.get('git_delivery', {}).get('summary', 'not requested')}"
             ),
         }
 
@@ -435,6 +641,9 @@ def build_sdlc_graph(
     graph.add_node("dev_approval_gate", dev_approval_node)
     graph.add_node("test_execution", test_node)
     graph.add_node("test_approval_gate", test_approval_node)
+    graph.add_node("git_delivery_prepare", prepare_git_delivery_node)
+    graph.add_node("git_push_approval_gate", git_push_approval_node)
+    graph.add_node("github_publish", github_publish_node)
     graph.add_node("escalate_human", escalate_node)
     graph.add_node("final_report", final_report_node)
 
@@ -482,10 +691,29 @@ def build_sdlc_graph(
         "test_approval_gate",
         route_after_test_approval,
         {
-            "final_report": "final_report",
+            "git_delivery_prepare": "git_delivery_prepare",
             "escalate_human": "escalate_human",
             "dev_implementation": "dev_implementation",
         },
+    )
+    graph.add_conditional_edges(
+        "git_delivery_prepare",
+        route_after_git_delivery_prepare,
+        {
+            "final_report": "final_report",
+            "escalate_human": "escalate_human",
+            "git_push_approval_gate": "git_push_approval_gate",
+        },
+    )
+    graph.add_conditional_edges(
+        "git_push_approval_gate",
+        route_after_git_push_approval,
+        {"github_publish": "github_publish", "escalate_human": "escalate_human"},
+    )
+    graph.add_conditional_edges(
+        "github_publish",
+        route_after_github_publish,
+        {"final_report": "final_report", "escalate_human": "escalate_human"},
     )
     graph.add_edge("escalate_human", END)
     graph.add_edge("final_report", END)
