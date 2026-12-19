@@ -1,13 +1,27 @@
 import asyncio
+import sys
 from types import SimpleNamespace
 
 import pytest
+
 from app.core.config import Settings
 from app.services.browser_qa_runner import BrowserQARunner
 
 TOOLS = [
     {"name": "navigate", "inputSchema": {"properties": {"url": {}}, "required": ["url"]}},
     {"name": "snapshot", "inputSchema": {"properties": {}}},
+    {
+        "name": "resize",
+        "inputSchema": {
+            "properties": {"width": {}, "height": {}},
+            "required": ["width", "height"],
+        },
+    },
+    {
+        "name": "evaluate",
+        "inputSchema": {"properties": {"function": {}}, "required": ["function"]},
+    },
+    {"name": "screenshot", "inputSchema": {"properties": {}}},
     {"name": "console messages", "inputSchema": {"properties": {}}},
     {"name": "page errors", "inputSchema": {"properties": {}}},
     {"name": "network requests", "inputSchema": {"properties": {}}},
@@ -32,6 +46,7 @@ class RecordingClient:
     def __init__(self, _config, **kwargs):
         self.calls = []
         self.closed = False
+        self.width = 1280
 
     async def __aenter__(self):
         events.append("browser-started")
@@ -49,6 +64,34 @@ class RecordingClient:
             raise RuntimeError("mock browser failure")
         if name == "snapshot":
             return {"content": [{"type": "text", "text": "page content"}]}
+        if name == "resize":
+            self.width = arguments["width"]
+        if name == "evaluate":
+            return {
+                "structuredContent": {
+                    "metrics": {
+                        "viewport_width": self.width,
+                        "client_width": self.width,
+                        "document_width": self.width,
+                        "horizontal_overflow": False,
+                        "broken_anchors": [],
+                        "menu_toggle": True,
+                    }
+                }
+            }
+        if name == "screenshot":
+            return {
+                "content": [
+                    {
+                        "type": "image",
+                        "mimeType": "image/png",
+                        "data": (
+                            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/"
+                            "x8AAwMCAO+jdf8AAAAASUVORK5CYII="
+                        ),
+                    }
+                ]
+            }
         return {}
 
 
@@ -97,6 +140,25 @@ def test_server_command_preserves_non_uvicorn_commands(tmp_path):
     runner.settings.browser_qa_start_cmd = "npm run dev -- --host=custom"
     command = runner._server_command(tmp_path, "127.0.0.1", 8123)
     assert command == ["npm", "run", "dev", "--", "--host=custom"]
+
+
+def test_server_command_serves_standalone_html_on_loopback(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "index.html").write_text("<!doctype html>", encoding="utf-8")
+    runner = BrowserQARunner(Settings(_env_file=None, workspace_root=tmp_path))
+
+    command = runner._server_command(source, "127.0.0.1", 8123)
+
+    assert command == [
+        sys.executable,
+        "-B",
+        "-m",
+        "http.server",
+        "8123",
+        "--bind",
+        "127.0.0.1",
+    ]
 
 
 @pytest.mark.asyncio
@@ -153,6 +215,7 @@ async def test_ephemeral_server_binds_loopback_checks_health_then_runs_browser_a
 
 @pytest.mark.asyncio
 async def test_manual_base_url_is_preferred_without_starting_server(tmp_path, monkeypatch):
+    (tmp_path / "demo" / "source").mkdir(parents=True)
     runner = _runner(tmp_path, base_url="http://127.0.0.1:8123")
     monkeypatch.setattr(
         "app.services.browser_qa_runner.subprocess.Popen",

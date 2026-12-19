@@ -9,7 +9,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app.core.config import Settings, get_settings
 from app.services.execution_broker import (
@@ -22,6 +24,8 @@ from app.services.execution_broker import (
 from app.services.qa_profiles import QAProfile, detect_qa_profile
 
 MAX_STATIC_CHECK_FILES = 256
+MAX_STATIC_HTML_FILES = 50
+MAX_STATIC_HTML_BYTES = 1_000_000
 IGNORED_STATIC_CHECK_DIRECTORIES = {
     ".git",
     ".pytest_cache",
@@ -37,12 +41,200 @@ IGNORED_STATIC_CHECK_DIRECTORIES = {
 }
 
 
+class _StaticHTMLDocument(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.has_doctype = False
+        self.html_lang = ""
+        self.has_charset = False
+        self.has_viewport = False
+        self.title = ""
+        self.heading_count = 0
+        self.ids: set[str] = set()
+        self.duplicate_ids: set[str] = set()
+        self.fragment_links: set[str] = set()
+        self.id_references: set[str] = set()
+        self.external_assets: list[str] = []
+        self.inline_handlers: list[str] = []
+        self.css_parts: list[str] = []
+        self.in_title = False
+        self.in_style = False
+
+    def handle_decl(self, decl: str) -> None:
+        if decl.casefold().startswith("doctype html"):
+            self.has_doctype = True
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {name.casefold(): value or "" for name, value in attrs}
+        tag = tag.casefold()
+        self.inline_handlers.extend(
+            f"<{tag}> {name}" for name, _ in attrs if name.casefold().startswith("on")
+        )
+        if tag == "html":
+            self.html_lang = values.get("lang", "").strip()
+        elif tag == "meta":
+            self.has_charset |= bool(values.get("charset", "").strip())
+            viewport = values.get("name", "").casefold() == "viewport"
+            content = values.get("content", "").casefold()
+            self.has_viewport |= viewport and "width=device-width" in content
+        elif tag == "title":
+            self.in_title = True
+        elif tag == "h1":
+            self.heading_count += 1
+        elif tag == "style":
+            self.in_style = True
+
+        element_id = values.get("id", "").strip()
+        if element_id:
+            if element_id in self.ids:
+                self.duplicate_ids.add(element_id)
+            self.ids.add(element_id)
+
+        href = values.get("href", "").strip()
+        if tag == "a" and href.startswith("#") and len(href) > 1:
+            self.fragment_links.add(href[1:])
+        for attr_name in ("aria-controls", "aria-labelledby", "aria-describedby"):
+            self.id_references.update(values.get(attr_name, "").split())
+
+        resource_url = ""
+        if tag in {"img", "script", "iframe", "source", "video", "audio"}:
+            resource_url = values.get("src", "").strip()
+        elif tag == "link" and "stylesheet" in values.get("rel", "").casefold().split():
+            resource_url = href
+        if resource_url:
+            scheme = urlsplit(resource_url).scheme.casefold()
+            if scheme in {"http", "https"} or resource_url.startswith("//"):
+                self.external_assets.append(resource_url)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.casefold() == "title":
+            self.in_title = False
+        elif tag.casefold() == "style":
+            self.in_style = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_title:
+            self.title += data
+        if self.in_style:
+            self.css_parts.append(data)
+
+
 class LocalSubprocessQARunner:
     """Runs bounded static checks and pytest using the shared Lite Python environment."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
         self._semaphore = asyncio.Semaphore(1)
+
+    def _run_static_html_profile(self, source: Path) -> TestExecutionResult:
+        html_files: list[Path] = []
+        for current, directories, filenames in os.walk(source, followlinks=False):
+            current_path = Path(current)
+            directories[:] = [
+                name
+                for name in directories
+                if name not in IGNORED_STATIC_CHECK_DIRECTORIES
+                and not (current_path / name).is_symlink()
+            ]
+            for name in filenames:
+                candidate = current_path / name
+                if (
+                    candidate.suffix.casefold() in {".html", ".htm"}
+                    and not candidate.is_symlink()
+                    and candidate.resolve().is_relative_to(source)
+                ):
+                    html_files.append(candidate)
+                    if len(html_files) > MAX_STATIC_HTML_FILES:
+                        return TestExecutionResult(
+                            TestStatus.ERROR,
+                            f"Static HTML QA is limited to {MAX_STATIC_HTML_FILES} files.",
+                        )
+
+        if not html_files:
+            return TestExecutionResult(
+                TestStatus.UNVERIFIED,
+                "No static HTML files were found.",
+            )
+
+        failures: list[str] = []
+        for path in html_files:
+            relative = path.relative_to(source).as_posix()
+            try:
+                if path.stat().st_size > MAX_STATIC_HTML_BYTES:
+                    failures.append(f"{relative}: exceeds the 1 MB static QA limit.")
+                    continue
+                document = _StaticHTMLDocument()
+                document.feed(path.read_text(encoding="utf-8"))
+                document.close()
+            except (OSError, UnicodeError, ValueError) as exc:
+                failures.append(f"{relative}: could not be parsed as UTF-8 HTML ({exc}).")
+                continue
+
+            if not document.has_doctype:
+                failures.append(f"{relative}: missing HTML5 doctype.")
+            if not document.html_lang:
+                failures.append(f"{relative}: <html> must declare a language.")
+            if not document.has_charset:
+                failures.append(f"{relative}: missing character encoding metadata.")
+            if not document.has_viewport:
+                failures.append(f"{relative}: missing responsive viewport metadata.")
+            if not document.title.strip():
+                failures.append(f"{relative}: missing a non-empty <title>.")
+            if document.heading_count == 0:
+                failures.append(f"{relative}: missing a primary heading.")
+            if document.duplicate_ids:
+                failures.append(
+                    f"{relative}: duplicate IDs: "
+                    f"{', '.join(sorted(document.duplicate_ids))}."
+                )
+            unresolved = (document.fragment_links | document.id_references) - document.ids
+            if unresolved:
+                failures.append(
+                    f"{relative}: unresolved in-page or ARIA references: "
+                    f"{', '.join(sorted(unresolved))}."
+                )
+            if document.external_assets:
+                failures.append(
+                    f"{relative}: external asset dependencies: "
+                    f"{', '.join(sorted(set(document.external_assets)))}."
+                )
+            if document.inline_handlers:
+                failures.append(
+                    f"{relative}: inline event handlers are not allowed: "
+                    f"{', '.join(sorted(set(document.inline_handlers)))}."
+                )
+            css = "\n".join(document.css_parts)
+            if not re.search(r"@media\b", css, re.IGNORECASE):
+                failures.append(f"{relative}: no responsive CSS @media rule was found.")
+            if re.search(r"url\(\s*['\"]?\s*(?:https?:)?//", css, re.IGNORECASE):
+                failures.append(f"{relative}: CSS contains an external asset URL.")
+
+        if failures:
+            return TestExecutionResult(
+                TestStatus.FAIL,
+                f"Static HTML checks failed for {len(failures)} issue(s).",
+                "\n".join(failures),
+                1,
+                {
+                    "static_html": {
+                        "status": TestStatus.FAIL.value,
+                        "summary": "; ".join(failures)[:500],
+                    }
+                },
+            )
+        return TestExecutionResult(
+            TestStatus.PASS,
+            f"Static HTML checks passed for {len(html_files)} file(s): document metadata, "
+            "responsive viewport/CSS, unique IDs, in-page/ARIA references, and offline assets.",
+            "",
+            0,
+            {
+                "static_html": {
+                    "status": TestStatus.PASS.value,
+                    "summary": f"Validated {len(html_files)} HTML file(s).",
+                }
+            }
+        )
 
     def _local_source(self, project_code: str) -> Path | None:
         if not PROJECT_CODE_PATTERN.fullmatch(project_code) or project_code in {".", ".."}:
@@ -595,6 +787,8 @@ class LocalSubprocessQARunner:
         profile = detect_qa_profile(source)
         if profile is QAProfile.NONE:
             return TestExecutionResult(TestStatus.UNVERIFIED, "No supported Python or Node/TS project profile was found.")
+        if profile is QAProfile.STATIC_HTML:
+            return self._run_static_html_profile(source)
         environment = self._environment(source)
         deadline = time.monotonic() + self.settings.local_qa_timeout_sec
         changed_paths: list[str] = []

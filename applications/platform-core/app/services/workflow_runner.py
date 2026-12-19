@@ -4,9 +4,15 @@ import uuid
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import structlog
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command
+from sqlalchemy import select
+from sqlalchemy.engine import make_url
+
 from app.core.config import get_settings
 from app.db.session import AsyncSessionLocal
 from app.models.enums import ApprovalStatus, TaskStatus, WorkflowStatus
@@ -18,9 +24,6 @@ from app.services.event_bus import get_event_bus
 from app.services.settings_service import SettingsService
 from app.workflow.graph import build_sdlc_graph
 from app.workflow.teams import classify_task_complexity
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.types import Command
-from sqlalchemy import select
 
 logger = structlog.get_logger(__name__)
 EVENT_CHANNEL = "aiteam:events"
@@ -79,8 +82,12 @@ class WorkflowRunner:
                 logger.info("redis_unavailable_using_local_event_bus", error=str(exc))
                 self.redis = None
 
-        pg_dsn = self.settings.database_url.replace("postgresql+asyncpg://", "postgresql://")
-        if pg_dsn.startswith("postgresql://"):
+        database_url = make_url(self.settings.database_url)
+        if database_url.get_backend_name() == "postgresql":
+            pg_dsn = self.settings.database_url.replace(
+                "postgresql+asyncpg://",
+                "postgresql://",
+            )
             try:
                 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
@@ -94,8 +101,34 @@ class WorkflowRunner:
             except Exception as exc:
                 logger.warning("postgres_checkpointer_fallback", error=str(exc))
                 self.checkpointer = MemorySaver()
+        elif database_url.get_backend_name() == "sqlite" and database_url.database not in {
+            None,
+            "",
+            ":memory:",
+        }:
+            try:
+                from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Persistent SQLite workflow resume requires langgraph-checkpoint-sqlite."
+                ) from exc
+            database_path = Path(database_url.database).resolve()
+            database_path.parent.mkdir(parents=True, exist_ok=True)
+            checkpoint_path = database_path.with_name(
+                f"{database_path.name}.checkpoints.sqlite3"
+            )
+            self._checkpointer_cm = AsyncSqliteSaver.from_conn_string(
+                str(checkpoint_path)
+            )
+            self.checkpointer = await self._checkpointer_cm.__aenter__()
+            await self.checkpointer.setup()
+            logger.info(
+                "workflow_checkpointer_ready",
+                backend="sqlite",
+                path=str(checkpoint_path),
+            )
         else:
-            logger.info("workflow_checkpointer_ready", backend="memory_lite")
+            logger.info("workflow_checkpointer_ready", backend="memory_ephemeral")
             self.checkpointer = MemorySaver()
         self.graph = build_sdlc_graph(self.runtime, AsyncSessionLocal, checkpointer=self.checkpointer)
         self._start_workers()
@@ -185,12 +218,14 @@ class WorkflowRunner:
                 self._active_jobs[project_id] = job
                 if job.kind == "start":
                     await self._run_start(job.item_id, job.notify_user_id)
-                else:
+                elif job.kind == "resume":
                     await self._run_resume(
                         job.item_id,
                         job.decision,
                         job.notify_user_id or 0,
                     )
+                else:
+                    await self._run_task_retry(job.item_id, job.notify_user_id)
             except asyncio.CancelledError:
                 if job is not None:
                     shutdown_task = asyncio.create_task(self._mark_shutdown_job(job))
@@ -271,8 +306,19 @@ class WorkflowRunner:
             )
         )
 
+    def schedule_task_retry(
+        self,
+        task_id: uuid.UUID,
+        notify_user_id: int | None,
+        *,
+        project_id: str,
+    ) -> None:
+        self._schedule(
+            _WorkflowJob("retry", task_id, project_id, notify_user_id)
+        )
+
     async def _mark_shutdown_job(self, job: _WorkflowJob) -> None:
-        reason = "Workflow cancelled because the server is shutting down."
+        reason = "Workflow interrupted because the server is shutting down."
         async with AsyncSessionLocal() as db:
             if job.kind == "start":
                 task = await db.get(Task, job.item_id)
@@ -281,13 +327,20 @@ class WorkflowRunner:
                     .where(WorkflowRun.task_id == job.item_id)
                     .order_by(WorkflowRun.started_at.desc())
                 )
-            else:
+            elif job.kind == "resume":
                 approval = await db.get(ApprovalRequest, job.item_id)
                 task = await db.get(Task, approval.task_id) if approval else None
                 workflow = (
                     await db.get(WorkflowRun, approval.workflow_run_id)
                     if approval
                     else None
+                )
+            else:
+                task = await db.get(Task, job.item_id)
+                workflow = await db.scalar(
+                    select(WorkflowRun)
+                    .where(WorkflowRun.task_id == job.item_id)
+                    .order_by(WorkflowRun.started_at.desc())
                 )
             if task is None:
                 return
@@ -298,8 +351,10 @@ class WorkflowRunner:
                 TaskStatus.ESCALATED.value,
             }:
                 return
-            task.status = TaskStatus.CANCELLED.value
-            task.failure_reason = reason
+            task.status = TaskStatus.FAILED.value
+            task.failure_reason = (
+                f"{reason} Retry can continue from the last saved checkpoint."
+            )
             if workflow is not None:
                 workflow.status = WorkflowStatus.WF_FAILED.value
                 workflow.current_node = "SERVER_SHUTDOWN"
@@ -309,8 +364,8 @@ class WorkflowRunner:
                 {
                     "type": "TASK_FAILED",
                     "task_id": str(task.id),
-                    "status": TaskStatus.CANCELLED.value,
-                    "error": reason,
+                    "status": TaskStatus.FAILED.value,
+                    "error": task.failure_reason,
                 }
             )
         except Exception:
@@ -425,6 +480,116 @@ class WorkflowRunner:
             logger.exception("workflow_resume_failed", task_id=str(task.id))
             await self._mark_failed(task.id, wf.id, notify_user_id, str(exc))
 
+    async def _run_task_retry(
+        self,
+        task_id: uuid.UUID,
+        notify_user_id: int | None,
+    ) -> None:
+        if self.graph is None:
+            return
+        async with AsyncSessionLocal() as db:
+            task = await db.get(Task, task_id)
+            if task is None:
+                return
+            project = await db.get(Project, task.project_id)
+            wf = await db.scalar(
+                select(WorkflowRun)
+                .where(WorkflowRun.task_id == task_id)
+                .order_by(WorkflowRun.started_at.desc())
+            )
+            if project is None or wf is None:
+                raise RuntimeError("Failed workflow retry requires its project and workflow run.")
+            previous_workflow_status = wf.status
+            task.status = TaskStatus.RUNNING.value
+            task.failure_reason = None
+            wf.status = WorkflowStatus.WF_RUNNING.value
+            await db.commit()
+            goal_text = f"{task.title}\n{task.description}"
+            init_state = {
+                "project_id": str(project.id),
+                "project_code": project.code,
+                "task_id": str(task.id),
+                "workflow_run_id": str(wf.id),
+                "autonomy_mode": task.autonomy_mode_override or project.autonomy_mode,
+                "plan_only": task.plan_only,
+                "complexity": classify_task_complexity(goal_text),
+                "goal": goal_text,
+                "loop_count": 0,
+                "max_loops": task.max_retries,
+                "retry_count": 0,
+                "max_retries": task.max_retries,
+                "last_error_hash": "",
+                "qa_feedback": "",
+                "external_docs_context": "",
+                "clarification_questions": [],
+                "clarification_answers": None,
+                "clarification_history": [],
+                "clarification_round": 0,
+                "max_clarification_rounds": 2,
+            }
+            thread_config = {"configurable": {"thread_id": wf.thread_id}}
+            user_id = notify_user_id or project.created_by
+
+        await self._publish(
+            {
+                "type": "TASK_STATUS",
+                "task_id": str(task_id),
+                "project_code": project.code,
+                "status": TaskStatus.RUNNING.value,
+                "message": "Retrying from the last saved workflow checkpoint.",
+            }
+        )
+        try:
+            snapshot = await self.graph.aget_state(thread_config)
+            if not snapshot.values:
+                graph_input = init_state
+            elif previous_workflow_status == WorkflowStatus.WF_FAILED.value:
+                graph_input = None
+            elif snapshot.values.get("dev_error"):
+                graph_input = Command(
+                    update={"dev_error": {}, "approval_decision": ""},
+                    goto="dev_implementation",
+                )
+            elif snapshot.values.get("test_status") == "FAIL":
+                graph_input = Command(
+                    update={
+                        "approval_decision": "",
+                        "last_error_hash": "",
+                        "max_retries": max(task.max_retries, 1),
+                        "max_loops": max(task.max_retries, 1),
+                        "qa_retry_allowed": True,
+                        "retry_count": 0,
+                        "loop_count": 0,
+                    },
+                    goto="dev_implementation",
+                )
+            elif snapshot.values.get("test_status") == "UNVERIFIED":
+                graph_input = Command(
+                    update={"approval_decision": ""},
+                    goto="test_execution",
+                )
+            elif (snapshot.values.get("git_delivery") or {}).get("status") == "FAILED":
+                graph_input = Command(
+                    update={"approval_decision": "", "git_delivery": {}},
+                    goto="git_delivery_prepare",
+                )
+            else:
+                raise RuntimeError(
+                    "The saved workflow checkpoint has no supported retry stage."
+                )
+            result = await self.graph.ainvoke(graph_input, config=thread_config)
+            await self._handle_graph_result(
+                task.id,
+                wf.id,
+                project.id,
+                project.code,
+                user_id,
+                result,
+            )
+        except Exception as exc:
+            logger.exception("workflow_task_retry_failed", task_id=str(task_id))
+            await self._mark_failed(task_id, wf.id, user_id, str(exc))
+
     async def _handle_graph_result(
         self,
         task_id: uuid.UUID,
@@ -447,6 +612,7 @@ class WorkflowRunner:
             task.qa_summary = result.get("test_report") or task.qa_summary
             task.qa_profiles_json = result.get("qa_profiles") or task.qa_profiles_json
             task.browser_qa_json = result.get("browser_qa") or task.browser_qa_json
+            task.git_delivery_json = result.get("git_delivery") or task.git_delivery_json
             task.retry_count = int(
                 result.get("retry_count", result.get("loop_count", task.retry_count))
             )
@@ -528,9 +694,11 @@ class WorkflowRunner:
                     "status": task.status,
                     "plan_only": plan_completed,
                     "final_report": result.get("final_report", "")[:1200],
+                    "git_delivery": result.get("git_delivery", {}),
                 }
             )
-            await self._discard_lite_checkpoint(wf.thread_id)
+            if not escalated:
+                await self._discard_lite_checkpoint(wf.thread_id)
         await self._notify_epic_task_finished(task_id)
 
     async def _mark_failed(
@@ -557,6 +725,4 @@ class WorkflowRunner:
                 "error": error[:600],
             }
         )
-        if wf:
-            await self._discard_lite_checkpoint(wf.thread_id)
         await self._notify_epic_task_finished(task_id)

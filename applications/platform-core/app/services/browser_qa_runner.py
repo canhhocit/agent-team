@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import binascii
 import ipaddress
 import json
 import os
@@ -13,20 +15,24 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import structlog
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.config import Settings, get_settings
 from app.services.agent_runtime import AgentRuntime
-from app.services.mcp_client import MCPClient, MCPError
 from app.services.execution_broker import PROJECT_CODE_PATTERN
+from app.services.mcp_client import MCPClient, MCPError
 from app.services.settings_service import SettingsService
-from sqlalchemy.ext.asyncio import AsyncSession
 
 BROWSER_QA_SEMAPHORE = asyncio.Semaphore(1)
 BROWSER_QA_CLEANUP_TIMEOUT_SEC = 5
+BROWSER_QA_VIEWPORTS = ((320, 900), (768, 900), (1280, 900))
+MAX_BROWSER_SCREENSHOT_BYTES = 4 * 1024 * 1024
 logger = structlog.get_logger(__name__)
 
 
@@ -85,7 +91,15 @@ def _find_tool(tools: list[dict], *terms: str) -> dict | None:
     return None
 
 
-def _tool_arguments(tool: dict, *, url: str = "", channel: str = "") -> dict[str, Any]:
+def _tool_arguments(
+    tool: dict,
+    *,
+    url: str = "",
+    channel: str = "",
+    width: int | None = None,
+    height: int | None = None,
+    script: str = "",
+) -> dict[str, Any]:
     schema = tool.get("inputSchema") or {}
     properties = schema.get("properties") or {}
     if not isinstance(properties, dict):
@@ -97,6 +111,16 @@ def _tool_arguments(tool: dict, *, url: str = "", channel: str = "") -> dict[str
             arguments[key] = url
         elif normalized in {"browser", "browserchannel", "channel"} and channel:
             arguments[key] = channel
+        elif normalized in {"width", "viewportwidth"} and width is not None:
+            arguments[key] = width
+        elif normalized in {"height", "viewportheight"} and height is not None:
+            arguments[key] = height
+        elif normalized in {"script", "expression", "function", "code", "javascript"} and script:
+            arguments[key] = script
+        elif normalized in {"format", "type"}:
+            arguments[key] = "png"
+        elif normalized in {"fullpage", "fullscreenshot"}:
+            arguments[key] = False
     if any(key not in arguments for key in schema.get("required", [])):
         raise MCPError(
             f"MCP tool {tool.get('name')} requires unsupported input arguments."
@@ -173,6 +197,92 @@ def _failed_network_items(result: dict) -> list[str]:
     return failed
 
 
+def _browser_metrics(result: dict) -> dict | None:
+    data = result.get("structuredContent", result)
+    if isinstance(data, dict):
+        for key in ("metrics", "result", "value", "data"):
+            nested = data.get(key)
+            if isinstance(nested, dict):
+                data = nested
+                break
+    if not isinstance(data, dict) or not {
+        "viewport_width",
+        "client_width",
+        "document_width",
+        "horizontal_overflow",
+        "broken_anchors",
+        "menu_toggle",
+    }.issubset(data):
+        try:
+            data = json.loads(_result_text(result))
+        except json.JSONDecodeError:
+            return None
+    required = {
+        "viewport_width",
+        "client_width",
+        "document_width",
+        "horizontal_overflow",
+        "broken_anchors",
+        "menu_toggle",
+    }
+    if not required.issubset(data):
+        return None
+    if (
+        not isinstance(data["viewport_width"], int)
+        or not isinstance(data["client_width"], int)
+        or not isinstance(data["document_width"], int)
+        or not isinstance(data["horizontal_overflow"], bool)
+        or not isinstance(data["broken_anchors"], list)
+        or not isinstance(data["menu_toggle"], bool)
+    ):
+        return None
+    return data
+
+
+def _save_screenshot(
+    source: Path,
+    result: dict,
+    width: int,
+) -> str | None:
+    content = result.get("content")
+    if not isinstance(content, list):
+        return None
+    image = next(
+        (
+            item
+            for item in content
+            if isinstance(item, dict)
+            and item.get("type") == "image"
+            and isinstance(item.get("data"), str)
+        ),
+        None,
+    )
+    if image is None:
+        return None
+    extensions = {
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/webp": ".webp",
+    }
+    mime_type = image.get("mimeType")
+    extension = extensions.get(mime_type)
+    if extension is None:
+        raise MCPError("Browser screenshot returned an unsupported image type.")
+    try:
+        image_bytes = base64.b64decode(image["data"], validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise MCPError("Browser screenshot returned invalid image data.") from exc
+    if not image_bytes or len(image_bytes) > MAX_BROWSER_SCREENSHOT_BYTES:
+        raise MCPError("Browser screenshot exceeded the allowed artifact size.")
+
+    artifact_dir = source.parent / "artifacts" / "browser-qa"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"{uuid.uuid4().hex[:12]}-{width}{extension}"
+    artifact_path = artifact_dir / filename
+    artifact_path.write_bytes(image_bytes)
+    return artifact_path.relative_to(source.parent).as_posix()
+
+
 def _result_text(result: dict) -> str:
     structured = result.get("structuredContent")
     if structured is not None:
@@ -188,7 +298,7 @@ def _result_text(result: dict) -> str:
 
 
 class BrowserQARunner:
-    """Runs one bounded browser observation session through enabled MCP."""
+    """Runs bounded responsive browser checks through the enabled local browser MCP."""
 
     def __init__(
         self,
@@ -251,8 +361,18 @@ class BrowserQARunner:
         candidates = [Path("app/main.py"), Path("main.py")]
         entry = next((candidate for candidate in candidates if (source / candidate).is_file()), None)
         if entry is None:
+            if any((source / filename).is_file() for filename in ("index.html", "index.htm")):
+                return [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "http.server",
+                    str(port),
+                    "--bind",
+                    host,
+                ]
             raise ValueError(
-                "No basic FastAPI entrypoint found. Configure BROWSER_QA_START_CMD to enable ephemeral Browser QA."
+                "No supported app entrypoint found. Configure BROWSER_QA_START_CMD to enable ephemeral Browser QA."
             )
         module = "app.main:app" if entry.parts[0] == "app" else "main:app"
         return [
@@ -391,7 +511,12 @@ class BrowserQARunner:
         project_id: str,
         autonomy_mode: str,
         project_code: str | None = None,
-    ) -> dict | None:
+    ) -> dict:
+        source_dir = self._project_source(project_code) if project_code else None
+        if project_code and source_dir is None:
+            return self._unverified(
+                "No safe project source directory is available for browser evidence."
+            )
         capabilities = await runtime.capabilities.list_effective(
             db,
             project_id=project_id,
@@ -412,7 +537,9 @@ class BrowserQARunner:
             None,
         )
         if capability is None:
-            return None
+            return self._unverified(
+                "No browser QA MCP capability is enabled for the QA role."
+            )
 
         channel = self.settings.browser_qa_browser_channel
         base_url = self.settings.browser_qa_base_url.strip()
@@ -442,7 +569,7 @@ class BrowserQARunner:
             temporary = None
             try:
                 if not base_url:
-                    source = self._project_source(project_code or "")
+                    source = source_dir or self._project_source(project_code or "")
                     if source is None:
                         return self._unverified(
                             "No safe project source directory is available for ephemeral Browser QA."
@@ -467,11 +594,16 @@ class BrowserQARunner:
                     console = _find_tool(tools, "console")
                     page_errors = _find_tool(tools, "page", "error")
                     network = _find_tool(tools, "network", "request")
+                    resize = _find_tool(tools, "resize")
+                    evaluate = _find_tool(tools, "evaluate")
+                    screenshot = _find_tool(tools, "screenshot")
                     close = _find_tool(tools, "close")
-                    if not all((navigate, snapshot, console, network, close)):
+                    if not all(
+                        (navigate, snapshot, console, network, resize, evaluate, screenshot, close)
+                    ):
                         return self._unverified(
-                            "MCP must expose navigation, snapshot, "
-                            "console, network, and close tools."
+                            "MCP must expose navigation, snapshot, resize, evaluate, "
+                            "screenshot, console, network, and close tools."
                         )
 
                     await client.call_tool(
@@ -486,6 +618,79 @@ class BrowserQARunner:
                         autonomy_mode=autonomy_mode,
                         readonly_browser=True,
                     )
+                    viewport_results = []
+                    screenshots = []
+                    for width, height in BROWSER_QA_VIEWPORTS:
+                        await client.call_tool(
+                            resize["name"],
+                            _tool_arguments(
+                                resize,
+                                channel=channel,
+                                width=width,
+                                height=height,
+                            ),
+                            autonomy_mode=autonomy_mode,
+                            readonly_browser=True,
+                        )
+                        metrics_result = await client.call_tool(
+                            evaluate["name"],
+                            _tool_arguments(
+                                evaluate,
+                                channel=channel,
+                                script=(
+                                    "(() => {"
+                                    "const root=document.documentElement;"
+                                    "const body=document.body;"
+                                    "const ids=new Set([...document.querySelectorAll('[id]')].map(e=>e.id));"
+                                    "const brokenAnchors=[...document.querySelectorAll('a[href^=\"#\"]')]"
+                                    ".map(a=>a.getAttribute('href'))"
+                                    ".filter(h=>h&&h.length>1&&!ids.has(decodeURIComponent(h.slice(1))));"
+                                    "let menuToggle=true;"
+                                    "if(innerWidth<=700){"
+                                    "const button=[...document.querySelectorAll('button[aria-controls][aria-expanded]')]"
+                                    ".find(b=>document.getElementById(b.getAttribute('aria-controls'))?.tagName==='NAV');"
+                                    "if(button){const before=button.getAttribute('aria-expanded');button.click();"
+                                    "const opened=button.getAttribute('aria-expanded')!==before;button.click();"
+                                    "menuToggle=opened&&button.getAttribute('aria-expanded')===before;}"
+                                    "}"
+                                    "return {viewport_width:innerWidth,client_width:root.clientWidth,"
+                                    "document_width:Math.max(root.scrollWidth,body?.scrollWidth||0),"
+                                    "horizontal_overflow:Math.max(root.scrollWidth,body?.scrollWidth||0)>root.clientWidth,"
+                                    "broken_anchors:brokenAnchors,menu_toggle:menuToggle};"
+                                    "})()"
+                                ),
+                            ),
+                            autonomy_mode=autonomy_mode,
+                            readonly_browser=True,
+                        )
+                        metrics = _browser_metrics(metrics_result)
+                        if metrics is None:
+                            return self._unverified(
+                                f"Browser layout metrics were unavailable at {width}px."
+                            )
+                        if metrics.get("viewport_width") != width:
+                            return self._unverified(
+                                f"Browser viewport did not resize to {width}px."
+                            )
+                        viewport_results.append(metrics)
+                        screenshot_result = await client.call_tool(
+                            screenshot["name"],
+                            _tool_arguments(screenshot, channel=channel),
+                            autonomy_mode=autonomy_mode,
+                            readonly_browser=True,
+                        )
+                        if project_code:
+                            artifact_path = _save_screenshot(
+                                source_dir,
+                                screenshot_result,
+                                width,
+                            )
+                            if artifact_path is None:
+                                return self._unverified(
+                                    f"Browser screenshot was not saved at {width}px."
+                                )
+                            screenshots.append({"width": width, "path": artifact_path})
+
                     console_result = await client.call_tool(
                         console["name"],
                         _tool_arguments(console, channel=channel),
@@ -524,16 +729,38 @@ class BrowserQARunner:
                         return self._unverified(
                             "Browser snapshot returned no page content."
                         )
+                    layout_errors = [
+                        f"{item['viewport_width']}px: horizontal overflow"
+                        for item in viewport_results
+                        if item["horizontal_overflow"]
+                    ]
+                    layout_errors.extend(
+                        f"{item['viewport_width']}px: broken in-page anchors "
+                        f"({len(item['broken_anchors'])})"
+                        for item in viewport_results
+                        if item["broken_anchors"]
+                    )
+                    layout_errors.extend(
+                        f"{item['viewport_width']}px: menu toggle failed"
+                        for item in viewport_results
+                        if not item["menu_toggle"]
+                    )
                     status = (
                         "FAIL"
-                        if console_errors or page_error_items or failed_network_requests
+                        if (
+                            console_errors
+                            or page_error_items
+                            or failed_network_requests
+                            or layout_errors
+                        )
                         else "PASS"
                     )
                     summary = (
-                        f"Browser {status}: snapshot captured; "
+                        f"Browser {status}: checked "
+                        f"{', '.join(f'{width}px' for width, _ in BROWSER_QA_VIEWPORTS)}; "
                         f"console errors={len(console_errors)}, "
                         f"page errors={len(page_error_items)}, failed network requests="
-                        f"{len(failed_network_requests)}."
+                        f"{len(failed_network_requests)}, layout issues={len(layout_errors)}."
                     )
                     return {
                         "status": status,
@@ -541,8 +768,15 @@ class BrowserQARunner:
                         "console_errors": console_errors[:10],
                         "page_errors": page_error_items[:10],
                         "failed_network_requests": failed_network_requests[:10],
+                        "layout_errors": layout_errors[:10],
+                        "viewports": viewport_results,
+                        "screenshots": screenshots,
                         "scenarios": [
-                            {"name": "local page navigation", "status": "PASS"}
+                            {"name": "local page navigation", "status": "PASS"},
+                            {
+                                "name": "responsive layout and navigation",
+                                "status": "FAIL" if layout_errors else "PASS",
+                            },
                         ],
                     }
             except (MCPError, TimeoutError, OSError) as exc:
@@ -601,5 +835,8 @@ class BrowserQARunner:
             "console_errors": [],
             "page_errors": [],
             "failed_network_requests": [],
+            "layout_errors": [],
+            "viewports": [],
+            "screenshots": [],
             "scenarios": [],
         }

@@ -24,6 +24,7 @@ class QAProfile(StrEnum):
     PYTHON = "python"
     NODE_TS = "node_ts"
     MIXED_FULLSTACK = "mixed_fullstack"
+    STATIC_HTML = "static_html"
 
 
 def detect_qa_profile(source: Path) -> QAProfile:
@@ -33,6 +34,7 @@ def detect_qa_profile(source: Path) -> QAProfile:
         for name in ("pyproject.toml", "requirements.txt")
     )
     has_node = (source / "package.json").is_file() and not (source / "package.json").is_symlink()
+    has_html = False
     for current, directories, filenames in os.walk(source, followlinks=False):
         current_path = Path(current)
         directories[:] = [
@@ -43,10 +45,14 @@ def detect_qa_profile(source: Path) -> QAProfile:
         ]
         if any(name.endswith(".py") for name in filenames):
             has_python = True
+        if any(Path(name).suffix.casefold() in {".html", ".htm"} for name in filenames):
+            has_html = True
         if has_python and has_node:
             return QAProfile.MIXED_FULLSTACK
     if has_node:
         return QAProfile.NODE_TS
     if has_python:
         return QAProfile.PYTHON
+    if has_html:
+        return QAProfile.STATIC_HTML
     return QAProfile.NONE

@@ -5,8 +5,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_db
 from app.models.enums import ProjectStatus
 from app.models.tables import Project
-from app.schemas.platform import ProjectCreate, ProjectModeUpdate, ProjectOut
+from app.schemas.platform import (
+    ProjectCreate,
+    ProjectGitRepositoryUpdate,
+    ProjectModeUpdate,
+    ProjectOut,
+)
 from app.services.audit import record_audit_log
+from app.services.git_manager import normalize_github_repository_url
 from app.services.workspace import ensure_project_workspace
 
 router = APIRouter(prefix="/projects", tags=["projects"])
@@ -18,6 +24,13 @@ async def create_project(payload: ProjectCreate, db: AsyncSession = Depends(get_
     if existing:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Project code already exists")
 
+    try:
+        git_repo_url = normalize_github_repository_url(payload.git_repo_url)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
     ws_path = ensure_project_workspace(payload.code)
     project = Project(
         code=payload.code,
@@ -26,7 +39,7 @@ async def create_project(payload: ProjectCreate, db: AsyncSession = Depends(get_
         autonomy_mode=payload.autonomy_mode.value,
         status=ProjectStatus.ACTIVE.value,
         workspace_path=str(ws_path),
-        git_repo_url=payload.git_repo_url,
+        git_repo_url=git_repo_url,
         budget_enforcement_enabled=payload.budget_enforcement_enabled,
         budget_limit_usd=payload.budget_limit_usd,
         created_by=payload.created_by,
@@ -88,6 +101,42 @@ async def update_project_mode(
         action="PROJECT_MODE_CHANGED",
         target_resource=f"project:{project.code}",
         details={"old_mode": old_mode, "new_mode": project.autonomy_mode},
+    )
+    await db.commit()
+    await db.refresh(project)
+    return project
+
+
+@router.patch("/{code}/git-repository", response_model=ProjectOut)
+async def update_project_git_repository(
+    code: str,
+    payload: ProjectGitRepositoryUpdate,
+    db: AsyncSession = Depends(get_db),
+) -> Project:
+    project = await db.scalar(select(Project).where(Project.code == code))
+    if not project:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    try:
+        normalized_url = normalize_github_repository_url(payload.git_repo_url)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    previous_url = project.git_repo_url
+    project.git_repo_url = normalized_url
+    await record_audit_log(
+        db,
+        actor_type="USER",
+        actor_id=payload.actor_id,
+        project_id=project.id,
+        action="PROJECT_GITHUB_REPO_UPDATED",
+        target_resource=f"project:{project.code}",
+        details={
+            "previously_configured": bool(previous_url),
+            "configured": bool(normalized_url),
+        },
     )
     await db.commit()
     await db.refresh(project)

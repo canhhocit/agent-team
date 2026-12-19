@@ -47,6 +47,8 @@ class SDLCState(TypedDict, total=False):
     quality_passed: bool
     browser_qa: dict
     qa_profiles: dict[str, dict[str, str]]
+    git_repo_url: str
+    git_delivery: dict[str, str]
 
     # Loop & Output
     loop_count: int

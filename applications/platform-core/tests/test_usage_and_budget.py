@@ -212,6 +212,52 @@ async def test_http_429_retries_and_honors_retry_after(usage_db, monkeypatch):
     assert sleeps == [0.0, 0.0]
 
 
+async def test_ninerouter_uses_longer_read_timeout(usage_db, monkeypatch):
+    db, project, task = usage_db
+    settings = get_settings()
+    monkeypatch.setattr(settings, "litellm_url", "")
+    monkeypatch.setattr(settings, "ninerouter_api_base", "https://ninerouter.example/v1")
+    monkeypatch.setattr(settings, "ninerouter_api_key", "test-ninerouter-key")
+    monkeypatch.setattr(settings, "groq_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "max_tokens_per_task", 0)
+    observed = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.update(request.extensions["timeout"])
+        request_body = __import__("json").loads(request.content)
+        observed["model"] = request_body["model"]
+        observed["stream"] = request_body["stream"]
+        return httpx.Response(
+            200,
+            json={
+                "model": "gr/qwen/qwen3.8-27b",
+                "choices": [{"message": {"content": "ready"}}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            },
+        )
+
+    result = await LLMGatewayClient(transport=httpx.MockTransport(handler)).chat_completion(
+        db,
+        project_id=project.id,
+        task_id=task.id,
+        execution_id=None,
+        model_alias="ba-qwen",
+        fallback_alias=None,
+        messages=[{"role": "user", "content": "ping"}],
+        role="ba",
+    )
+
+    assert result["content"] == "ready"
+    assert result["provider"] == "ninerouter"
+    assert result["model_used"] == "gr/qwen/qwen3.8-27b"
+    assert observed["model"] == "gr/qwen/qwen3.8-27b"
+    assert observed["stream"] is False
+    assert observed["read"] == 300.0
+    assert observed["connect"] == 15.0
+
+
 async def test_missing_fallback_credentials_are_skipped_cleanly(usage_db, monkeypatch):
     db, project, task = usage_db
     settings = get_settings()

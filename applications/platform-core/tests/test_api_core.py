@@ -14,13 +14,14 @@ os.environ["INTERNAL_API_TOKEN"] = "test-internal-token"
 os.environ["FERNET_SECRET_KEY"] = Fernet.generate_key().decode("utf-8")
 
 from app.api.v1 import capabilities as capabilities_api  # noqa: E402
+from app.api.v1 import tasks as tasks_api  # noqa: E402
 from app.api.v1.events import _event_stream  # noqa: E402
 from app.core.config import Settings, get_settings  # noqa: E402
 from app.core.security import decrypt_secret, encrypt_secret  # noqa: E402
 from app.db.base import Base  # noqa: E402
 from app.db.session import get_db  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models.enums import ApprovalStatus  # noqa: E402
+from app.models.enums import ApprovalStatus, TaskStatus, WorkflowStatus  # noqa: E402
 from app.models.tables import ApprovalRequest, Project, Task, WorkflowRun  # noqa: E402
 from app.services.capability_service import CapabilityService  # noqa: E402
 from app.services.workflow_runner import WorkflowRunner  # noqa: E402
@@ -102,6 +103,76 @@ async def test_health_and_auth_guard(test_client: AsyncClient):
     assert unauth.status_code == 401
 
 
+async def test_local_lite_same_origin_browser_does_not_need_token(
+    test_client: AsyncClient,
+    monkeypatch,
+):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "database_url", "sqlite+aiosqlite:///:memory:")
+    monkeypatch.setattr(settings, "sandbox_mode", "local")
+    headers = {
+        "origin": "http://127.0.0.1:8000",
+        "sec-fetch-site": "same-origin",
+    }
+    transport = ASGITransport(app=app, client=("127.0.0.1", 12345))
+    async with AsyncClient(
+        transport=transport,
+        base_url="http://127.0.0.1:8000",
+        headers=headers,
+    ) as client:
+        status = await client.get("/api/v1/setup/status")
+        projects = await client.get("/api/v1/projects")
+
+    assert status.json()["auth_required"] is False
+    assert projects.status_code == 200
+
+
+async def test_local_lite_cross_site_request_still_needs_token(
+    test_client: AsyncClient,
+    monkeypatch,
+):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "database_url", "sqlite+aiosqlite:///:memory:")
+    monkeypatch.setattr(settings, "sandbox_mode", "local")
+    headers = {
+        "origin": "https://untrusted.example",
+        "sec-fetch-site": "cross-site",
+    }
+    transport = ASGITransport(app=app, client=("127.0.0.1", 12345))
+    async with AsyncClient(
+        transport=transport,
+        base_url="http://127.0.0.1:8000",
+        headers=headers,
+    ) as client:
+        status = await client.get("/api/v1/setup/status")
+        projects = await client.get("/api/v1/projects")
+
+    assert status.json()["auth_required"] is True
+    assert projects.status_code == 401
+
+
+async def test_compose_mode_still_requires_token_on_loopback(
+    test_client: AsyncClient,
+    monkeypatch,
+):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "database_url", "postgresql+asyncpg://user:pass@db/test")
+    monkeypatch.setattr(settings, "sandbox_mode", "docker")
+    headers = {
+        "origin": "http://127.0.0.1:8000",
+        "sec-fetch-site": "same-origin",
+    }
+    transport = ASGITransport(app=app, client=("127.0.0.1", 12345))
+    async with AsyncClient(
+        transport=transport,
+        base_url="http://127.0.0.1:8000",
+        headers=headers,
+    ) as client:
+        response = await client.get("/api/v1/projects")
+
+    assert response.status_code == 401
+
+
 async def test_project_and_task_lifecycle(test_client: AsyncClient):
     headers = {"X-Internal-Token": "test-internal-token"}
 
@@ -119,6 +190,20 @@ async def test_project_and_task_lifecycle(test_client: AsyncClient):
     proj_data = create_proj.json()
     assert proj_data["code"] == "lib-mgmt"
     assert proj_data["autonomy_mode"] == "A"
+
+    repo_res = await test_client.patch(
+        "/api/v1/projects/lib-mgmt/git-repository",
+        headers=headers,
+        json={"git_repo_url": "https://github.com/acme/library.git", "actor_id": "owner"},
+    )
+    assert repo_res.status_code == 200
+    assert repo_res.json()["git_repo_url"] == "https://github.com/acme/library.git"
+    invalid_repo_res = await test_client.patch(
+        "/api/v1/projects/lib-mgmt/git-repository",
+        headers=headers,
+        json={"git_repo_url": "https://example.com/acme/library", "actor_id": "owner"},
+    )
+    assert invalid_repo_res.status_code == 422
 
     mode_res = await test_client.patch(
         "/api/v1/projects/lib-mgmt/mode",
@@ -149,6 +234,68 @@ async def test_project_and_task_lifecycle(test_client: AsyncClient):
     resume_res = await test_client.post(f"/api/v1/tasks/{task_id}/resume", headers=headers)
     assert resume_res.status_code == 200
     assert resume_res.json()["status"] == "RUNNING"
+    retry_res = await test_client.post(f"/api/v1/tasks/{task_id}/retry", headers=headers)
+    assert retry_res.status_code == 409
+
+
+async def test_failed_task_retry_schedules_checkpoint_resume(tmp_path, monkeypatch):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'retry.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    class RetryScheduler:
+        scheduled = None
+
+        def schedule_task_retry(self, task_id, notify_user_id, *, project_id):
+            self.scheduled = (task_id, notify_user_id, project_id)
+
+    scheduler = RetryScheduler()
+    monkeypatch.setattr(
+        WorkflowRunner,
+        "get",
+        classmethod(lambda cls: scheduler),
+    )
+    try:
+        async with session_factory() as db:
+            project = Project(
+                code="retry-api",
+                name="Retry API",
+                workspace_path=str(tmp_path / "workspace"),
+                created_by=7,
+            )
+            db.add(project)
+            await db.flush()
+            task = Task(
+                project_id=project.id,
+                title="Retry task",
+                description="Resume a saved workflow",
+                status=TaskStatus.FAILED.value,
+                failure_reason="Temporary failure",
+            )
+            db.add(task)
+            await db.flush()
+            workflow = WorkflowRun(
+                task_id=task.id,
+                thread_id="retry-api-thread",
+                status=WorkflowStatus.WF_FAILED.value,
+            )
+            db.add(workflow)
+            await db.commit()
+            task_id = task.id
+            project_id = str(project.id)
+
+        async with session_factory() as db:
+            retried = await tasks_api.retry_task(task_id, actor_id="7", db=db)
+            assert retried.status == TaskStatus.QUEUED.value
+            assert retried.failure_reason is None
+        assert scheduler.scheduled == (task_id, 7, project_id)
+    finally:
+        await engine.dispose()
 
 
 async def test_task_diff_endpoint_returns_files_from_local_task_branch(test_client: AsyncClient):

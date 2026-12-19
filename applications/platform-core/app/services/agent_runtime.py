@@ -3,6 +3,9 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.models.enums import PermissionTier
 from app.models.tables import AgentDefinition, AgentExecution
 from app.services.capability_service import CapabilityService
@@ -11,8 +14,6 @@ from app.services.llm_gateway import LLMGatewayClient
 from app.services.mcp_client import MCPClient
 from app.services.settings_service import SettingsService
 from app.services.usage_service import is_sqlite_session, run_sqlite_write
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 TIER_RANK: dict[str, int] = {
     PermissionTier.READ_WORKSPACE.value: 1,
@@ -85,6 +86,7 @@ class AgentRuntime:
         prompt: str,
         instance_label: str | None = None,
         model_override: str | None = None,
+        max_tokens: int | None = None,
         commit_execution_before_call: bool = False,
     ) -> dict:
         agent_def = await self.require_permission(
@@ -111,6 +113,10 @@ class AgentRuntime:
 
         dynamic_model = await self.settings_service.model_for_role(db, role) if role else None
         chosen_model = model_override or dynamic_model or agent_def.default_model_alias
+        dynamic_fallback = (
+            await self.settings_service.fallback_model_for_role(db, role) if role else None
+        )
+        fallback_model = dynamic_fallback or agent_def.fallback_model_alias
         execution_id = uuid.uuid4()
         independent_sqlite_writes = (
             commit_execution_before_call and is_sqlite_session(db)
@@ -153,6 +159,8 @@ class AgentRuntime:
                 "task_id": str(task_id),
                 "execution_id": str(execution_id),
                 "agent_code": agent_code,
+                "instance_label": instance_label or f"{agent_code}#1",
+                "model_used": chosen_model,
                 "status": "RUNNING",
                 "message": f"{agent_code} started.",
             }
@@ -165,11 +173,12 @@ class AgentRuntime:
                 task_id=task_id,
                 execution_id=execution_id,
                 model_alias=chosen_model,
-                fallback_alias=agent_def.fallback_model_alias,
+                fallback_alias=fallback_model,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": prompt},
                 ],
+                max_tokens=max_tokens,
                 role=role or "dev",
                 independent_usage_write=independent_sqlite_writes,
             )
@@ -199,8 +208,14 @@ class AgentRuntime:
                     "task_id": str(task_id),
                     "execution_id": str(execution_id),
                     "agent_code": agent_code,
+                    "instance_label": instance_label or f"{agent_code}#1",
+                    "model_used": result["model_used"],
                     "status": "COMPLETED",
                     "message": result["content"][:240],
+                    "prompt_tokens": int(result.get("prompt_tokens", 0)),
+                    "completion_tokens": int(result.get("completion_tokens", 0)),
+                    "cost_usd": float(result.get("cost_usd", 0)),
+                    "latency_ms": int(result.get("latency_ms", 0)),
                 }
             )
             return {
@@ -237,8 +252,11 @@ class AgentRuntime:
                     "task_id": str(task_id),
                     "execution_id": str(execution_id),
                     "agent_code": agent_code,
+                    "instance_label": instance_label or f"{agent_code}#1",
+                    "model_used": chosen_model,
                     "status": "FAILED",
-                    "message": "Agent execution failed.",
+                    "error_code": type(exc).__name__,
+                    "message": f"Agent execution failed ({type(exc).__name__}).",
                 }
             )
             raise

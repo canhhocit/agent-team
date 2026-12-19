@@ -23,7 +23,18 @@ from app.services.llm_gateway import LLMGatewayClient  # noqa: E402
 from app.workflow.graph import build_sdlc_graph  # noqa: E402
 
 
-async def test_full_e2e_library_management_and_observability(tmp_path: Path):
+async def test_full_e2e_library_management_and_observability(tmp_path: Path, monkeypatch):
+    async def browser_qa_pass(*args, **kwargs):
+        return {
+            "status": TestStatus.PASS.value,
+            "summary": "Browser QA passed at all required viewports.",
+            "console_errors": [],
+            "page_errors": [],
+            "failed_network_requests": [],
+            "layout_errors": [],
+        }
+
+    monkeypatch.setattr("app.workflow.graph.BrowserQARunner.run", browser_qa_pass)
     get_settings.cache_clear()
     settings = get_settings()
     settings.workspace_root = tmp_path / "workspace"

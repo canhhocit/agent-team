@@ -117,6 +117,19 @@ def _parse_clarification_json(content: str) -> dict:
     return {}
 
 
+def _contains_positive_term(text: str, term: str) -> bool:
+    pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)")
+    negation = re.compile(
+        r"(?:\bno\b|\bnot\b|\bnever\b|\bwithout\b|\bavoid\b|\bskip\b|"
+        r"\bexclude\b|\bdo\s+not\b|\bdon't\b|\bdoesn't\b|không|đừng)"
+        r"(?:\s+\w+){0,3}\s*$"
+    )
+    return any(
+        not negation.search(text[max(0, match.start() - 48):match.start()])
+        for match in pattern.finditer(text)
+    )
+
+
 def _classify_dev_scope(state: SDLCState) -> str:
     goal = str(state.get("goal", "")).casefold()
     paths = [str(path).replace("\\", "/").casefold() for path in state.get("planned_files", [])]
@@ -133,7 +146,7 @@ def _classify_dev_scope(state: SDLCState) -> str:
         "html", "css", "react", "vue", "angular", "website",
     )
     frontend_technology_terms = ("javascript", "typescript", "node.js")
-    backend = any(contains_term(term) for term in backend_terms) or any(
+    backend = any(_contains_positive_term(goal, term) for term in backend_terms) or any(
         any(part in f"/{path.strip('/')}/" for part in ("backend/", "server/", "api/"))
         or path.endswith(".py")
         for path in paths
@@ -144,7 +157,7 @@ def _classify_dev_scope(state: SDLCState) -> str:
         for path in paths
     )
     page_phrases = ("the page", "a page", "landing page", "web page", "page layout", "page design")
-    if not backend and (
+    if (
         any(contains_term(term) for term in frontend_technology_terms)
         or any(Path(path).suffix in {".js", ".ts"} for path in paths)
         or any(phrase in goal for phrase in page_phrases)
@@ -353,9 +366,9 @@ def classify_task_complexity(goal: str) -> str:
         "giao diện", "giao dien", "form", "fix", "sửa nhỏ", "script",
     )
 
-    if len(text) >= 450 or sum(1 for k in large_kw if k in text) >= 2:
+    if sum(1 for k in large_kw if _contains_positive_term(text, k)) >= 2:
         return "LARGE"
-    if any(k in text for k in medium_kw):
+    if any(_contains_positive_term(text, k) for k in medium_kw):
         return "MEDIUM"
     if any(k in text for k in small_kw) or len(text) < 220:
         return "SMALL"
@@ -697,10 +710,16 @@ async def run_dev_team(
         fe = await runtime.run_agent(
             db, agent_code="dev_frontend", project_id=pid, task_id=tid, workflow_run_id=wid,
             prompt=(
-                f"Implement the complete frontend as a single self-contained HTML file (inline CSS/JS) "
-                f"inside a ```html code block on branch {branch}.\nGoal: {state['goal']}\nSpec:\n{spec_ctx}{bugs_context}"
-                f"{repo_context_section}{api_contract_section}{patch_guidance}"
+                "Implement the complete frontend as one self-contained index.html file with "
+                "inline CSS and JavaScript. Return exactly one ```html fenced block containing "
+                "the complete HTML document. Do not call tools, return patches, or add prose.\n"
+                f"Task: {state['goal']}\n"
+                f"SRS: {state.get('srs_summary', spec_ctx)[:1800]}\n"
+                f"Existing source context:\n{repo_context_section[:2200]}"
+                f"{bugs_context}"
             ),
+            max_tokens=8192,
+            commit_execution_before_call=True,
         )
     else:
         if dev_scope == "fullstack" and complexity != "SMALL":

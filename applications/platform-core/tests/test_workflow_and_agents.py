@@ -27,6 +27,7 @@ from app.services.execution_broker import TestExecutionResult, TestStatus  # noq
 from app.services.git_manager import GitPolicyError, GitWorkspaceManager  # noqa: E402
 from app.services.llm_gateway import BudgetExceededError, LLMGatewayClient  # noqa: E402
 from app.services.patch_service import PatchApplyError, PatchService  # noqa: E402
+from app.services.settings_service import SettingsService  # noqa: E402
 from app.workflow.graph import _qa_error_hash, build_sdlc_graph  # noqa: E402
 from app.workflow.teams import _extract_file_blocks, run_dev_team, run_test_team  # noqa: E402
 
@@ -79,6 +80,63 @@ async def test_agent_registry_and_permissions(db_env):
                 agent_code="ba_requirement",
                 required_tier=PermissionTier.GIT_PUSH,
             )
+
+
+async def test_agent_runtime_uses_team_primary_and_fallback_settings(db_env):
+    factory, tmp_path = db_env
+    captured = {}
+
+    class CaptureGateway:
+        async def chat_completion(self, _db, **kwargs):
+            captured.update(kwargs)
+            return {
+                "content": "done",
+                "model_used": kwargs["model_alias"],
+                "cost_usd": 0.0,
+            }
+
+    async def publish_event(_payload):
+        return None
+
+    async with factory() as db:
+        await ensure_default_agents(db)
+        project = Project(
+            code="model-routing",
+            name="Model routing",
+            workspace_path=str(tmp_path / "model-routing"),
+        )
+        db.add(project)
+        await db.flush()
+        task = Task(project_id=project.id, title="Task", description="Test model routing")
+        db.add(task)
+        await db.flush()
+        workflow = WorkflowRun(task_id=task.id, thread_id="model-routing-thread")
+        db.add(workflow)
+        await db.flush()
+        await SettingsService().update(
+            db,
+            {
+                "models": {"DEV_MODEL": "custom-dev-model"},
+                "fallback_models": {"DEV_FALLBACK_MODEL": "custom-dev-fallback"},
+            },
+        )
+
+        await AgentRuntime(
+            gateway=CaptureGateway(),
+            event_publisher=publish_event,
+        ).run_agent(
+            db,
+            agent_code="dev_backend",
+            project_id=project.id,
+            task_id=task.id,
+            workflow_run_id=workflow.id,
+            prompt="Implement a small change.",
+            max_tokens=8192,
+        )
+
+    assert captured["model_alias"] == "custom-dev-model"
+    assert captured["fallback_alias"] == "custom-dev-fallback"
+    assert captured["max_tokens"] == 8192
 
 
 async def test_dev_team_checks_git_permission_before_creating_workspace(db_env):
@@ -577,8 +635,20 @@ async def test_small_task_runs_only_3_agents(db_env):
     assert (tmp_path / "workspace" / "fe-small" / "source" / "index.html").exists()
 
 
-async def test_mode_c_requests_approval_at_each_workflow_boundary(db_env):
+async def test_mode_c_requests_approval_at_each_workflow_boundary(db_env, monkeypatch):
     factory, tmp_path = db_env
+
+    async def browser_qa_pass(*args, **kwargs):
+        return {
+            "status": TestStatus.PASS.value,
+            "summary": "Browser QA passed at all required viewports.",
+            "console_errors": [],
+            "page_errors": [],
+            "failed_network_requests": [],
+            "layout_errors": [],
+        }
+
+    monkeypatch.setattr("app.workflow.graph.BrowserQARunner.run", browser_qa_pass)
 
     def llm_handler(request: httpx.Request) -> httpx.Response:
         import json
@@ -649,5 +719,6 @@ async def test_mode_c_requests_approval_at_each_workflow_boundary(db_env):
 
     final_state = await graph.ainvoke(Command(resume="APPROVED"), config=config)
     assert final_state["quality_passed"] is True
+    assert final_state["git_delivery"]["status"] == "SKIPPED"
     assert final_state["escalated"] is False
     assert "COMPLETED" in final_state["final_report"]

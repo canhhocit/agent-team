@@ -3,14 +3,17 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from langgraph.graph import END, START, StateGraph
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from app.db.base import Base
 from app.models.enums import TaskStatus, WorkflowStatus
 from app.models.tables import Project, Task, WorkflowRun
+from app.services.settings_service import SettingsService
 from app.services.workflow_runner import WorkflowRunner, _WorkflowJob
 from app.workflow import teams
 from app.workflow.teams import _run_parallel_dev_agents, _validate_disjoint_dev_outputs
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
 class FakeAgentSession:
@@ -194,7 +197,38 @@ async def workflow_db(tmp_path, monkeypatch):
     await engine.dispose()
 
 
-async def test_shutdown_marks_active_and_queued_tasks_cancelled(workflow_db):
+async def test_sqlite_checkpoints_survive_runner_restart(workflow_db, monkeypatch):
+    async def skip_settings_load(self, db):
+        return None
+
+    monkeypatch.setattr(SettingsService, "apply_stored", skip_settings_load)
+    runner = WorkflowRunner()
+    db_path = workflow_db.kw["bind"].url.database
+    runner.settings.database_url = f"sqlite+aiosqlite:///{db_path}"
+    monkeypatch.setattr(runner, "_start_workers", lambda: None)
+    await runner.startup()
+
+    builder = StateGraph(dict)
+    builder.add_node("save", lambda state: state)
+    builder.add_edge(START, "save")
+    builder.add_edge("save", END)
+    config = {"configurable": {"thread_id": "persistent-checkpoint"}}
+    await builder.compile(checkpointer=runner.checkpointer).ainvoke(
+        {"value": "persisted"},
+        config=config,
+    )
+    await runner.shutdown()
+
+    reopened = WorkflowRunner()
+    monkeypatch.setattr(reopened, "_start_workers", lambda: None)
+    await reopened.startup()
+    graph = builder.compile(checkpointer=reopened.checkpointer)
+    snapshot = await graph.aget_state(config)
+    assert snapshot.values == {"value": "persisted"}
+    await reopened.shutdown()
+
+
+async def test_shutdown_marks_active_and_queued_tasks_retryable(workflow_db):
     async with workflow_db() as db:
         project = Project(
             code="shutdown-project",
@@ -250,10 +284,13 @@ async def test_shutdown_marks_active_and_queued_tasks_cancelled(workflow_db):
         updated_workflows = list(
             await db.scalars(select(WorkflowRun).order_by(WorkflowRun.thread_id))
         )
-    assert all(task.status == TaskStatus.CANCELLED.value for task in updated_tasks)
+    assert all(task.status == TaskStatus.FAILED.value for task in updated_tasks)
     assert all(
         task.failure_reason
-        == "Workflow cancelled because the server is shutting down."
+        == (
+            "Workflow interrupted because the server is shutting down. "
+            "Retry can continue from the last saved checkpoint."
+        )
         for task in updated_tasks
     )
     assert all(workflow.status == WorkflowStatus.WF_FAILED.value for workflow in updated_workflows)

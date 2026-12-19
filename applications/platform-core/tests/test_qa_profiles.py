@@ -30,6 +30,74 @@ def test_qa_profile_detection_python_node_and_mixed(tmp_path):
     assert detect_qa_profile(mixed_project) is QAProfile.MIXED_FULLSTACK
 
 
+def test_qa_profile_detection_static_html(tmp_path):
+    static_project = tmp_path / "static"
+    static_project.mkdir()
+    (static_project / "index.html").write_text(
+        "<!doctype html><html lang='vi'><head><title>Demo</title></head><body></body></html>",
+        encoding="utf-8",
+    )
+
+    assert detect_qa_profile(static_project) is QAProfile.STATIC_HTML
+
+
+@pytest.mark.asyncio
+async def test_static_html_profile_passes_self_contained_responsive_page(tmp_path):
+    source = tmp_path / "demo" / "source"
+    source.mkdir(parents=True)
+    (source / "index.html").write_text(
+        """<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Trang chữ ký số</title>
+  <style>@media (max-width: 600px) { body { padding: 1rem; } }</style>
+</head>
+<body>
+  <main id="main"><h1>Chữ ký số</h1><a href="#main">Xem thêm</a></main>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    runner = LocalSubprocessQARunner(Settings(_env_file=None, workspace_root=tmp_path))
+
+    result = await runner.execute("demo")
+
+    assert result.status is TestStatus.PASS
+    assert "responsive viewport/CSS" in result.summary
+
+
+@pytest.mark.asyncio
+async def test_static_html_profile_fails_broken_links_and_remote_assets(tmp_path):
+    source = tmp_path / "demo" / "source"
+    source.mkdir(parents=True)
+    (source / "index.html").write_text(
+        """<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Demo</title>
+  <link rel="stylesheet" href="https://example.test/site.css">
+  <style>@media (max-width: 600px) { body { padding: 1rem; } }</style>
+</head>
+<body><h1>Demo</h1><a href="#missing">Broken</a><button onclick="doSomething()">Do</button></body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    runner = LocalSubprocessQARunner(Settings(_env_file=None, workspace_root=tmp_path))
+
+    result = await runner.execute("demo")
+
+    assert result.status is TestStatus.FAIL
+    assert "unresolved in-page" in result.logs
+    assert "external asset dependencies" in result.logs
+    assert "inline event handlers" in result.logs
+
+
 @pytest.mark.asyncio
 async def test_node_profile_is_unverified_without_local_node_modules(tmp_path, monkeypatch):
     source = tmp_path / "demo" / "source"

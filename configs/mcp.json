@@ -1,0 +1,13 @@
+{
+  "google-docs-sheets": {
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@modelcontextprotocol/server-google-drive"
+    ],
+    "env_keys": [
+      "GOOGLE_OAUTH_CREDENTIALS"
+    ]
+  }
+}

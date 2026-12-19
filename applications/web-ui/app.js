@@ -1,12 +1,15 @@
 const STORAGE_KEY = "aiteam_internal_token";
+const THEME_STORAGE_KEY = "aiteam_theme";
 
 const state = {
   token: localStorage.getItem(STORAGE_KEY) || "",
+  authRequired: true,
   projects: [],
   activeProjectCode: localStorage.getItem("aiteam_active_project") || "",
   epics: [],
   controlListView: "tasks",
   tasks: [],
+  taskSearch: "",
   taskStatusFilter: "ALL",
   taskFormTouched: false,
   selectedTaskId: null,
@@ -28,6 +31,36 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+function applyTheme(theme, persist = false) {
+  const selectedTheme = theme === "light" ? "light" : "dark";
+  const isLight = selectedTheme === "light";
+  document.documentElement.dataset.theme = selectedTheme;
+  const button = $("btnThemeToggle");
+  button.setAttribute("aria-pressed", String(isLight));
+  button.setAttribute("aria-label", `Chuyển sang giao diện ${isLight ? "tối" : "sáng"}`);
+  button.title = button.getAttribute("aria-label");
+  $("themeToggleLabel").textContent = isLight ? "Tối" : "Sáng";
+  button.querySelector(".theme-icon-sun").hidden = isLight;
+  button.querySelector(".theme-icon-moon").hidden = !isLight;
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, selectedTheme);
+    } catch (_) {
+      // The selected theme still applies for this page even if storage is unavailable.
+    }
+  }
+}
+
+function initializeTheme() {
+  let savedTheme = "dark";
+  try {
+    savedTheme = localStorage.getItem(THEME_STORAGE_KEY) || "dark";
+  } catch (_) {
+    savedTheme = "dark";
+  }
+  applyTheme(savedTheme);
+}
 
 function toast(msg, isError = false) {
   const el = document.createElement("div");
@@ -86,19 +119,20 @@ function closeTokenModal() {
 /* ---------------- SSE Realtime ---------------- */
 function connectSSE() {
   if (state.sse) state.sse.close();
-  if (!state.token) return;
+  if (state.authRequired && !state.token) return;
 
   const dot = $("sseDot");
   const txt = $("sseStatusText");
   dot.className = "live-dot";
-  txt.textContent = "CONNECTING";
+  txt.textContent = "ĐANG KẾT NỐI";
 
-  const es = new EventSource(`/api/v1/events/stream?token=${encodeURIComponent(state.token)}`);
+  const tokenQuery = state.token ? `?token=${encodeURIComponent(state.token)}` : "";
+  const es = new EventSource(`/api/v1/events/stream${tokenQuery}`);
   state.sse = es;
 
   es.onopen = () => {
     dot.className = "live-dot online";
-    txt.textContent = "LIVE";
+    txt.textContent = "ĐANG ĐỒNG BỘ";
   };
 
   es.onmessage = async (ev) => {
@@ -160,7 +194,7 @@ function connectSSE() {
 
   es.onerror = () => {
     dot.className = "live-dot error";
-    txt.textContent = "RECONNECTING";
+    txt.textContent = "ĐANG KẾT NỐI LẠI";
   };
 }
 
@@ -171,6 +205,7 @@ async function loadProjects() {
   sel.innerHTML = "";
   if (!state.projects.length) {
     sel.innerHTML = `<option value="">Chưa có dự án</option>`;
+    syncModeUI();
     return;
   }
   state.projects.forEach((p) => {
@@ -460,8 +495,40 @@ function renderCapabilityPreview(preview) {
 
 function syncModeUI() {
   const proj = state.projects.find((p) => p.code === state.activeProjectCode);
+  const gitRepoButton = $("btnProjectGitHub");
+  gitRepoButton.disabled = !proj;
+  gitRepoButton.dataset.linked = String(Boolean(proj?.git_repo_url));
+  gitRepoButton.title = proj?.git_repo_url
+    ? `GitHub đã liên kết: ${proj.git_repo_url}`
+    : "Liên kết repository GitHub với dự án";
+  const modeDetails = {
+    A: {
+      label: "Mode A · Tự chạy",
+      description: "Chạy BA → DEV → QA liền mạch, không dừng ở các bước duyệt thường.",
+    },
+    B: {
+      label: "Mode B · Duyệt SRS",
+      description: "Dừng sau khi BA hoàn tất SRS để bạn duyệt trước khi bắt đầu DEV.",
+    },
+    C: {
+      label: "Mode C · Từng bước",
+      description: "Chờ bạn duyệt tại các mốc BA, DEV và QA.",
+    },
+  };
+  const currentMode = proj?.autonomy_mode;
+  const details = modeDetails[currentMode];
+  const switcher = $("modeSwitcher");
+  switcher.dataset.mode = details ? currentMode : "";
+  $("modeCurrentLabel").textContent = details ? details.label : "Chưa chọn dự án";
+  $("modeDescription").textContent = details
+    ? details.description
+    : "Chọn hoặc tạo dự án để đổi chế độ.";
+
   document.querySelectorAll("#modeSwitcher .seg-btn").forEach((btn) => {
-    btn.classList.toggle("active", proj && btn.dataset.mode === proj.autonomy_mode);
+    const active = Boolean(details) && btn.dataset.mode === currentMode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+    btn.disabled = !proj;
   });
 }
 
@@ -500,7 +567,7 @@ function setControlListView(view) {
 }
 
 function taskMatchesFilter(task, filter) {
-  const status = String(task.status || "").toUpperCase();
+  const status = taskStatusForDisplay(task);
   if (filter === "ACTIVE") return ["RUNNING", "QUEUED", "PAUSED"].includes(status);
   if (filter === "WAITING") return ["WAITING_APPROVAL", "WAITING_USER"].includes(status);
   if (filter === "ERROR") return ["FAILED", "ERROR", "ESCALATED", "CANCELLED"].includes(status);
@@ -508,30 +575,85 @@ function taskMatchesFilter(task, filter) {
   return true;
 }
 
+function taskStatusForDisplay(task, workflowStatus = "") {
+  const status = String(task.status || "").toUpperCase();
+  const workflowFailed = String(workflowStatus).toUpperCase() === "WF_FAILED";
+  if (
+    ["RUNNING", "QUEUED", "PAUSED"].includes(status) &&
+    (workflowFailed || Boolean(task.failure_reason))
+  ) {
+    return "FAILED";
+  }
+  return status;
+}
+
+function taskStatusLabel(status) {
+  const labels = {
+    QUEUED: "Đang chờ",
+    RUNNING: "Đang chạy",
+    WAITING_APPROVAL: "Chờ duyệt",
+    WAITING_USER: "Cần phản hồi",
+    PAUSED: "Đã tạm dừng",
+    FAILED: "Thất bại",
+    ERROR: "Thất bại",
+    ESCALATED: "Cần xử lý",
+    CANCELLED: "Đã hủy",
+    COMPLETED: "Hoàn tất",
+    PLAN_COMPLETED: "Đã lập kế hoạch",
+    ROLLED_BACK: "Đã hoàn tác",
+  };
+  return labels[status] || status;
+}
+
+function normalizeTaskSearch(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[đĐ]/g, "d")
+    .toLowerCase()
+    .trim();
+}
+
 function renderTaskList() {
   const list = $("taskList");
+  const query = normalizeTaskSearch(state.taskSearch);
+  $("btnClearTaskSearch").classList.toggle("hidden", !query);
   if (!state.tasks.length) {
     list.innerHTML = `<div class="empty-state">Chưa có task nào cho dự án này.</div>`;
     return;
   }
-  const tasks = state.tasks.filter((task) => taskMatchesFilter(task, state.taskStatusFilter));
+  const tasks = state.tasks.filter((task) => {
+    if (!taskMatchesFilter(task, state.taskStatusFilter)) return false;
+    if (!query) return true;
+    const searchable = normalizeTaskSearch(
+      `${task.title || ""} ${task.description || ""} ${task.id || ""} ${task.failure_reason || ""}`,
+    );
+    return searchable.includes(query);
+  });
   if (!tasks.length) {
-    list.innerHTML = `<div class="empty-state">Không có task phù hợp với bộ lọc này.</div>`;
+    const message = query
+      ? "Không tìm thấy task khớp với từ khóa và bộ lọc hiện tại."
+      : "Không có task phù hợp với bộ lọc này.";
+    list.innerHTML = `<div class="empty-state">${message}</div>`;
     return;
   }
   list.innerHTML = tasks
-    .map(
-      (t) => `
-    <div class="task-card ${t.id === state.selectedTaskId ? "selected" : ""}" data-id="${t.id}">
+    .map((t) => {
+      const status = taskStatusForDisplay(t);
+      const error = status === "FAILED" && t.failure_reason
+        ? `<div class="task-card-error">${escapeHtml(t.failure_reason)}</div>`
+        : "";
+      return `
+    <div class="task-card ${t.id === state.selectedTaskId ? "selected" : ""}" data-id="${escapeHtml(t.id)}">
       <div class="task-card-top">
         <div class="task-card-title">${escapeHtml(t.title)}</div>
-        <span class="status-badge st-${escapeHtml(t.status)}">${escapeHtml(t.status)}</span>
+        <span class="status-badge st-${escapeHtml(status)}">${escapeHtml(taskStatusLabel(status))}</span>
       </div>
       <div class="task-card-desc">${escapeHtml(t.description)}</div>
+      ${error}
       <div class="task-card-usage mono-label">${Number(t.usage?.total_tokens || 0).toLocaleString()} tokens · $${Number(t.usage?.estimated_cost_usd || 0).toFixed(4)} · ${(Number(t.usage?.duration_ms || 0) / 1000).toFixed(1)}s</div>
     </div>`
-    )
-    .join("");
+    }).join("");
 
   list.querySelectorAll(".task-card").forEach((card) => {
     card.addEventListener("click", () => selectTask(card.dataset.id));
@@ -657,16 +779,33 @@ async function selectTask(taskId) {
 async function loadTaskDetails(taskId) {
   const data = await api(`/tasks/${taskId}/details`);
   const { task, workflow_run: wf, executions, usage } = data;
+  const displayStatus = taskStatusForDisplay(task, wf?.status);
   state.selectedTask = task;
   state.selectedExecutions = executions;
   $("selectedTaskTitle").textContent = task.title;
   $("taskControls").classList.remove("hidden");
-  $("metaStatus").textContent = task.status;
+  $("metaStatus").textContent = taskStatusLabel(displayStatus);
+  $("metaStatus").className = `status-badge st-${displayStatus}`;
+  const failureNotice = $("taskFailureNotice");
+  if (displayStatus === "FAILED") {
+    failureNotice.textContent = `Task đã dừng: ${task.failure_reason || "Workflow thất bại trước khi hoàn tất."}`;
+    failureNotice.classList.remove("hidden");
+  } else {
+    failureNotice.textContent = "";
+    failureNotice.classList.add("hidden");
+  }
+  $("btnPauseTask").classList.toggle("hidden", !["RUNNING", "QUEUED"].includes(displayStatus));
+  $("btnResumeTask").classList.toggle("hidden", displayStatus !== "PAUSED");
+  $("btnRetryTask").classList.toggle("hidden", !["FAILED", "ESCALATED"].includes(displayStatus));
+  $("btnCancelTask").classList.toggle(
+    "hidden",
+    !["RUNNING", "QUEUED", "PAUSED", "WAITING_APPROVAL", "WAITING_USER"].includes(displayStatus),
+  );
   $("metaLoops").textContent = wf ? wf.loop_count : 0;
   $("metaTokens").textContent = Number(usage.total_tokens ?? (usage.prompt_tokens + usage.completion_tokens)).toLocaleString();
   $("metaCost").textContent = `$${Number(usage.estimated_cost_usd ?? usage.total_cost_usd).toFixed(4)}`;
   $("metaDuration").textContent = `${(Number(usage.duration_ms || 0) / 1000).toFixed(1)}s`;
-  const rollbackUnavailable = ["RUNNING", "QUEUED", "PAUSED", "ROLLED_BACK"].includes(task.status);
+  const rollbackUnavailable = ["RUNNING", "QUEUED", "PAUSED", "ROLLED_BACK"].includes(displayStatus);
   $("btnRollbackTask").disabled = rollbackUnavailable || !task.base_commit_sha;
   $("btnRollbackTask").classList.toggle("hidden", rollbackUnavailable || !task.base_commit_sha);
   const plannedFiles = data.planned_files || [];
@@ -674,8 +813,10 @@ async function loadTaskDetails(taskId) {
   const apiContract = data.api_contract || {};
   const qaProfiles = data.qa_evidence?.profiles || {};
   const browserQa = data.qa_evidence?.browser || {};
+  const gitDelivery = data.qa_evidence?.git_delivery || {};
   const hasQaEvidence = Object.values(qaProfiles).some((item) => item?.status && item.status !== "NOT_RUN")
-    || Boolean(browserQa.status && browserQa.status !== "NOT_RUN");
+    || Boolean(browserQa.status && browserQa.status !== "NOT_RUN")
+    || Boolean(gitDelivery.status);
   $("taskSrsPanel").classList.toggle(
     "hidden",
     !srs && !plannedFiles.length && !apiContract.endpoints?.length && !hasQaEvidence,
@@ -686,12 +827,20 @@ async function loadTaskDetails(taskId) {
     ["Frontend/Node QA", qaProfiles.node_ts],
     ["DB Migration", qaProfiles.db_migration],
     ["Browser QA", browserQa],
+    ["GitHub delivery", gitDelivery],
   ];
-  $("taskQaProfiles").innerHTML = qaRows
+  const qaMarkup = qaRows
     .map(([label, evidence]) => `<div class="task-qa-profile"><strong>${escapeHtml(label)}</strong><span class="status-badge st-${escapeHtml(evidence?.status || "NOT_RUN")}">${escapeHtml(evidence?.status || "NOT_RUN")}</span><span>${escapeHtml(evidence?.summary || "Chưa chạy")}</span></div>`)
     .join("");
+  const screenshotMarkup = (browserQa.screenshots || [])
+    .map((screenshot) => {
+      const artifactUrl = `/api/v1/workspace/${encodeURIComponent(data.project_code)}/artifact?path=${encodeURIComponent(screenshot.path)}&token=${encodeURIComponent(state.token)}`;
+      return `<a class="qa-screenshot-link" href="${escapeHtml(artifactUrl)}" target="_blank" rel="noreferrer"><img src="${escapeHtml(artifactUrl)}" alt="Ảnh Browser QA tại ${Number(screenshot.width)}px" loading="lazy" /><span>${Number(screenshot.width)}px</span></a>`;
+    })
+    .join("");
+  $("taskQaProfiles").innerHTML = `${qaMarkup}${screenshotMarkup ? `<div class="qa-screenshots" aria-label="Ảnh chụp Browser QA">${screenshotMarkup}</div>` : ""}`;
 
-  renderWorkflowGraph(task.status, wf ? wf.current_node : null);
+  renderWorkflowGraph(displayStatus, wf ? wf.current_node : null);
   renderExecutions(executions);
 }
 
@@ -722,24 +871,24 @@ function renderWorkflowGraph(taskStatus, currentNode) {
     const badge = node.querySelector(".wf-badge");
     if (isDone || (activeIdx > -1 && idx < activeIdx)) {
       node.classList.add("done");
-      badge.textContent = "DONE";
+      badge.textContent = "Xong";
     } else if (idx === activeIdx && isWaiting) {
       node.classList.add("waiting");
-      badge.textContent = "WAITING";
+      badge.textContent = "Chờ duyệt";
     } else if (idx === activeIdx && isPaused) {
       node.classList.add("paused");
-      badge.textContent = "PAUSED";
+      badge.textContent = "Tạm dừng";
     } else if (idx === activeIdx && isFailed) {
       node.classList.add("failed");
-      badge.textContent = status;
+      badge.textContent = "Thất bại";
     } else if (idx === activeIdx && isCancelled) {
       node.classList.add("cancelled");
-      badge.textContent = "CANCELLED";
+      badge.textContent = "Đã hủy";
     } else if (idx === activeIdx && !isDone) {
       node.classList.add("active");
-      badge.textContent = "RUNNING";
+      badge.textContent = "Đang chạy";
     } else {
-      badge.textContent = "IDLE";
+      badge.textContent = "Chưa chạy";
     }
   });
 
@@ -755,17 +904,26 @@ function renderExecutions(executions) {
   const box = $("executionsList");
   const liveEvents = state.liveExecutionEvents
     .filter((event) => event.task_id === state.selectedTaskId)
-    .map(
-      (event) => `
+    .map((event) => {
+      const eventUsage = Number(event.prompt_tokens || 0) + Number(event.completion_tokens || 0);
+      const telemetry = [
+        event.model_used ? `Model: ${escapeHtml(event.model_used)}` : "",
+        event.latency_ms ? `${(Number(event.latency_ms) / 1000).toFixed(1)}s` : "",
+        eventUsage ? `${eventUsage.toLocaleString()} tokens` : "",
+        event.cost_usd ? `$${Number(event.cost_usd).toFixed(4)}` : "",
+        event.error_code ? `Lỗi: ${escapeHtml(event.error_code)}` : "",
+        event.timestamp ? new Date(event.timestamp).toLocaleTimeString("vi-VN") : "",
+      ].filter(Boolean).join(" · ");
+      return `
     <div class="exec-card">
       <div class="exec-head">
         <span class="exec-agent">${escapeHtml(event.agent_code || "workflow")}</span>
-        <span class="status-badge st-${escapeHtml(event.status)}">${escapeHtml(event.status)}</span>
+        <span class="status-badge st-${escapeHtml(event.status || "UNKNOWN")}">${escapeHtml(event.status || "UNKNOWN")}</span>
       </div>
       <div class="exec-output">${escapeHtml(event.message || "")}</div>
-      <div class="exec-model">${event.timestamp ? new Date(event.timestamp).toLocaleTimeString("vi-VN") : ""}</div>
-    </div>`
-    );
+      <div class="exec-model">${telemetry}</div>
+    </div>`;
+    });
   if (!executions.length && !liveEvents.length) {
     box.innerHTML = `<div class="empty-state">Chưa có agent nào chạy cho task này.</div>`;
     return;
@@ -776,10 +934,17 @@ function renderExecutions(executions) {
     <div class="exec-card">
       <div class="exec-head">
         <span class="exec-agent">${escapeHtml(ex.instance_label)}</span>
-        <span class="status-badge st-${ex.status}">${ex.status}</span>
+        <span class="status-badge st-${escapeHtml(ex.status)}">${escapeHtml(ex.status)}</span>
       </div>
       <div class="exec-model">Model: ${escapeHtml(ex.model_used)}</div>
       <div class="exec-output">${escapeHtml(ex.output_summary || ex.input_summary || "Đang xử lý...")}</div>
+      <div class="exec-model">
+        ${Number(ex.usage?.total_tokens || 0).toLocaleString()} tokens ·
+        LLM ${(Number(ex.usage?.latency_ms || 0) / 1000).toFixed(1)}s ·
+        Agent ${(Number(ex.duration_ms || 0) / 1000).toFixed(1)}s ·
+        $${Number(ex.usage?.cost_usd || 0).toFixed(4)}
+        ${ex.usage?.failed_requests ? ` · ${Number(ex.usage.failed_requests)} request lỗi` : ""}
+      </div>
     </div>`
     )
     .join("");
@@ -1018,15 +1183,87 @@ async function openWorkspaceFile(path) {
 }
 
 /* ---------------- Agents & Models (Phase 2) ---------------- */
+const TEAM_MODEL_ROLES = [
+  ["BA", "BA_MODEL", "BA_FALLBACK_MODEL", "Phân tích nghiệp vụ"],
+  ["DEV", "DEV_MODEL", "DEV_FALLBACK_MODEL", "Phát triển"],
+  ["QA", "QA_MODEL", "QA_FALLBACK_MODEL", "Kiểm thử (TEST)"],
+];
+
+function modelRouteLabel(alias) {
+  const model = state.models.find((item) => item.alias === alias);
+  return model
+    ? `${model.alias} · ${model.provider} · ${model.model}`
+    : alias
+      ? `Model tùy chỉnh · ${alias}`
+      : "Chưa cấu hình";
+}
+
 async function loadAgentsAndModels() {
-  const [models, agents] = await Promise.all([api("/models"), api("/agents")]);
+  const [models, agents, settings] = await Promise.all([
+    api("/models"),
+    api("/agents"),
+    api("/settings"),
+  ]);
   state.models = models;
   state.agents = agents;
+  state.runtimeSettings = settings;
+
+  const modelOptions = models
+    .map((model) => `<option value="${escapeHtml(model.alias)}">${escapeHtml(model.alias)} · ${escapeHtml(model.provider)} / ${escapeHtml(model.model)}</option>`)
+    .join("");
+  $("teamModelsGrid").innerHTML = `
+    <datalist id="teamModelAliases">${modelOptions}</datalist>
+    ${TEAM_MODEL_ROLES.map(([role, modelKey, fallbackKey, label]) => {
+      const selectedModel = settings.models[modelKey] || "";
+      const selectedFallback = settings.fallback_models?.[fallbackKey] || "";
+      return `
+        <div class="team-model-card" data-team-role="${role}">
+          <div class="team-model-card-heading">
+            <div>
+              <span class="mono-label">${role} · ${label}</span>
+              <div class="brand-sub">Model chính và model dự phòng của nhóm</div>
+            </div>
+          </div>
+          <label class="env-field">
+            <span class="mono-label">MODEL CHÍNH</span>
+            <div class="team-model-input-row">
+              <input class="text-input" data-team-model="${modelKey}" list="teamModelAliases" value="${escapeHtml(selectedModel)}" maxlength="128" autocomplete="off" />
+              <button type="button" class="btn btn-ghost btn-sm" data-test-team-model="${role}">Test model</button>
+            </div>
+            <span class="model-route brand-sub" data-team-model-route="${modelKey}">${escapeHtml(modelRouteLabel(selectedModel))}</span>
+          </label>
+          <label class="env-field">
+            <span class="mono-label">FALLBACK</span>
+            <input class="text-input" data-team-model="${fallbackKey}" list="teamModelAliases" value="${escapeHtml(selectedFallback)}" maxlength="128" autocomplete="off" placeholder="Để trống: dùng fallback riêng của Agent" />
+            <span class="model-route brand-sub" data-team-model-route="${fallbackKey}">${escapeHtml(selectedFallback ? modelRouteLabel(selectedFallback) : "Đang dùng fallback riêng của từng Agent")}</span>
+          </label>
+          <div class="model-test-status brand-sub" data-team-model-test-status="${role}" role="status" aria-live="polite"></div>
+        </div>`;
+    }).join("")}`;
+
+  document.querySelectorAll("[data-team-model]").forEach((input) => {
+    input.addEventListener("input", () => {
+      const value = input.value.trim();
+      const route = document.querySelector(`[data-team-model-route="${input.dataset.teamModel}"]`);
+      route.textContent = input.dataset.teamModel.endsWith("_FALLBACK_MODEL") && !value
+        ? "Đang dùng fallback riêng của từng Agent"
+        : modelRouteLabel(value);
+    });
+  });
+  document.querySelectorAll("[data-test-team-model]").forEach((button) => {
+    button.addEventListener("click", () => testTeamModel(button));
+  });
 
   const grid = $("agentsGrid");
   grid.innerHTML = agents
     .map(
-      (a) => `
+      (a) => {
+        const role = a.team === "TEST" ? "QA" : a.team;
+        const modelKey = `${role}_MODEL`;
+        const fallbackKey = `${role}_FALLBACK_MODEL`;
+        const primary = settings.models[modelKey] || a.default_model_alias;
+        const fallback = settings.fallback_models?.[fallbackKey] || a.fallback_model_alias;
+        return `
     <div class="agent-card" data-code="${escapeHtml(a.code)}">
       <div class="agent-head">
         <div>
@@ -1035,16 +1272,16 @@ async function loadAgentsAndModels() {
         </div>
         <label class="mono-label"><input type="checkbox" class="agent-active" ${a.is_active ? "checked" : ""} /> Active</label>
       </div>
-      <div class="form-row">
-        <select class="select-input agent-model">
-          ${models.map((m) => `<option value="${m.alias}" ${m.alias === a.default_model_alias ? "selected" : ""}>${m.alias} (${m.provider})</option>`).join("")}
-        </select>
+      <div class="agent-model-summary">
+        <div><span class="mono-label">MODEL</span><span>${escapeHtml(modelRouteLabel(primary))}</span></div>
+        <div><span class="mono-label">FALLBACK</span><span>${escapeHtml(modelRouteLabel(fallback))}</span></div>
       </div>
       <textarea class="textarea-input agent-prompt">${escapeHtml(a.system_prompt || "")}</textarea>
       <div class="approval-actions">
         <button class="btn btn-primary btn-sm save-agent-btn">Lưu cấu hình</button>
       </div>
-    </div>`
+    </div>`;
+      }
     )
     .join("");
 
@@ -1054,7 +1291,6 @@ async function loadAgentsAndModels() {
       await api(`/agents/${encodeURIComponent(code)}`, {
         method: "PATCH",
         body: JSON.stringify({
-          default_model_alias: card.querySelector(".agent-model").value,
           system_prompt: card.querySelector(".agent-prompt").value,
           is_active: card.querySelector(".agent-active").checked,
           actor_id: "web-owner",
@@ -1063,6 +1299,75 @@ async function loadAgentsAndModels() {
       toast(`Đã cập nhật agent ${code}`);
     });
   });
+}
+
+async function testTeamModel(button) {
+  const role = button.dataset.testTeamModel;
+  const card = button.closest(".team-model-card");
+  const modelInput = card.querySelector(`[data-team-model="${role}_MODEL"]`);
+  const fallbackInput = card.querySelector(`[data-team-model="${role}_FALLBACK_MODEL"]`);
+  const status = card.querySelector(`[data-team-model-test-status="${role}"]`);
+  const model = modelInput.value.trim();
+  if (!model) {
+    status.textContent = "Nhập model chính trước khi kiểm tra.";
+    status.className = "model-test-status brand-sub test-error";
+    return;
+  }
+  button.disabled = true;
+  status.className = "model-test-status brand-sub";
+  status.textContent = `Đang kiểm tra ${model}…`;
+  const defaultAgentCode = { BA: "ba_lead", DEV: "dev_lead", QA: "qa_lead" }[role];
+  const fallbackModel = fallbackInput.value.trim() ||
+    state.agents.find((agent) => agent.code === defaultAgentCode)?.fallback_model_alias ||
+    null;
+  try {
+    const result = await api("/settings/test-llm", {
+      method: "POST",
+      body: JSON.stringify({
+        role,
+        model,
+        fallback_model: fallbackModel,
+      }),
+    });
+    status.classList.add(result.ok ? "test-ok" : "test-error");
+    if (!result.ok) {
+      status.textContent = result.reason;
+    } else if (result.model_used && result.model_used !== model) {
+      status.textContent = `Model chính lỗi; fallback hoạt động · ${result.provider} / ${result.model_used} · ${result.latency_ms}ms`;
+    } else {
+      status.textContent = `Kết nối OK · ${result.provider} / ${result.model_used || model} · ${result.latency_ms}ms`;
+    }
+  } catch (error) {
+    status.classList.add("test-error");
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function saveTeamModelSettings() {
+  const models = {};
+  const fallback_models = {};
+  TEAM_MODEL_ROLES.forEach(([role, modelKey, fallbackKey]) => {
+    const card = document.querySelector(`[data-team-role="${role}"]`);
+    models[modelKey] = card.querySelector(`[data-team-model="${modelKey}"]`).value.trim();
+    fallback_models[fallbackKey] = card.querySelector(`[data-team-model="${fallbackKey}"]`).value.trim();
+  });
+  $("btnSaveAgentModels").disabled = true;
+  $("teamModelsStatus").textContent = "Đang lưu cấu hình model…";
+  try {
+    await api("/settings", {
+      method: "PUT",
+      body: JSON.stringify({ models, fallback_models }),
+    });
+    toast("Đã lưu model chính và fallback cho BA, DEV, TEST.");
+    await loadAgentsAndModels();
+  } catch (error) {
+    $("teamModelsStatus").textContent = error.message;
+    throw error;
+  } finally {
+    $("btnSaveAgentModels").disabled = false;
+  }
 }
 
 /* ---------------- Observability ---------------- */
@@ -1107,7 +1412,14 @@ const GROUP_TITLES = {
   telegram: { title: "Telegram Bot & User ID", accent: "accent-cyan" },
   platform: { title: "Platform & Bảo Mật", accent: "accent-emerald" },
 };
-
+const PROVIDER_CHECKS = [
+  ["groq", "Groq"],
+  ["gemini", "Gemini"],
+  ["openai", "OpenAI"],
+  ["anthropic", "Anthropic"],
+  ["ninerouter", "NineRouter"],
+  ["litellm", "LiteLLM"],
+];
 async function loadEnvConfig() {
   const data = await api("/env");
   $("envPathHint").textContent = `File: ${data.env_path} (${data.env_exists ? "đã tồn tại" : "sẽ tự tạo mới khi lưu"})`;
@@ -1136,7 +1448,7 @@ async function loadEnvConfig() {
             <input
               id="env_${f.key}"
               data-env-key="${f.key}"
-              type="${f.secret ? "password" : "text"}"
+              type="${f.secret && f.group !== "llm" ? "password" : "text"}"
               class="text-input"
               value="${escapeHtml(f.value || "")}"
               placeholder="${escapeHtml(f.placeholder || "")}"
@@ -1145,26 +1457,79 @@ async function loadEnvConfig() {
           </div>`
           )
           .join("")}
+        ${gKey === "llm" ? `
+          <div class="provider-tests">
+            <div>
+              <span class="mono-label accent-cyan">KIỂM TRA API KEY PROVIDER · KHÔNG TEST MODEL</span>
+              <div class="brand-sub">Dùng key đã lưu trong .env; thao tác này chỉ đọc danh sách model, không gọi model.</div>
+            </div>
+            ${PROVIDER_CHECKS.map(([provider, label]) => `
+              <div class="provider-test-row" data-provider-row="${provider}">
+                <button type="button" class="btn btn-ghost btn-sm" data-test-provider="${provider}">Kiểm tra API key ${label}</button>
+                <span class="provider-test-status brand-sub" role="status" aria-live="polite"></span>
+              </div>`).join("")}
+          </div>` : ""}
       </div>`;
     })
     .join("");
+
+  document.querySelectorAll("[data-test-provider]").forEach((button) => {
+    button.addEventListener("click", () => testProvider(button));
+  });
+}
+
+async function testProvider(button) {
+  const provider = button.dataset.testProvider;
+  const row = button.closest("[data-provider-row]");
+  const status = row.querySelector(".provider-test-status");
+  row.querySelector("details")?.remove();
+  button.disabled = true;
+  status.className = "provider-test-status brand-sub";
+  status.textContent = "Đang kiểm tra API key…";
+  try {
+    const result = await api("/settings/test-provider", {
+      method: "POST",
+      body: JSON.stringify({ provider }),
+    });
+    status.classList.add(result.ok ? "test-ok" : "test-error");
+    if (!result.ok) {
+      status.textContent = result.reason;
+      return;
+    }
+    status.textContent = `Kết nối OK · ${result.model_count} model khả dụng`;
+    if (result.models.length) {
+      const details = document.createElement("details");
+      details.className = "provider-model-list";
+      const summary = document.createElement("summary");
+      summary.textContent = "Xem danh sách model";
+      details.append(summary);
+      const list = document.createElement("div");
+      list.className = "provider-model-items";
+      result.models.slice(0, 30).forEach((model) => {
+        const item = document.createElement("code");
+        item.textContent = model;
+        list.append(item);
+      });
+      details.append(list);
+      row.append(details);
+    }
+  } catch (error) {
+    status.classList.add("test-error");
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function loadRuntimeSettings() {
   const data = await api("/settings");
   state.runtimeSettings = data;
-  const models = Object.entries(data.models || {}).map(([key, value]) => `
-    <label class="env-field">
-      <span class="mono-label">${escapeHtml(key)}</span>
-      <input class="text-input" data-runtime-model="${escapeHtml(key)}" value="${escapeHtml(value)}" maxlength="128" />
-    </label>`).join("");
   const limits = Object.entries(data.limits || {}).map(([key, value]) => `
     <label class="env-field">
       <span class="mono-label">${escapeHtml(key)}</span>
       <input class="text-input" data-runtime-limit="${escapeHtml(key)}" value="${escapeHtml(value)}" ${key === "BROWSER_QA_CHANNEL" ? 'list="browserChannels"' : 'type="number"'} />
     </label>`).join("");
   $("runtimeSettingsGrid").innerHTML = `
-    <div class="settings-card"><h3>Models theo role</h3>${models}</div>
     <div class="settings-card"><h3>Giới hạn vận hành</h3>${limits}<datalist id="browserChannels"><option value="chrome"><option value="msedge"></datalist></div>`;
   const mcpGroups = Object.entries(data.mcp_env || {}).map(([slug, env]) => `
     <div class="settings-card">
@@ -1180,12 +1545,8 @@ async function loadRuntimeSettings() {
 }
 
 async function saveRuntimeSettings() {
-  const models = {};
   const limits = {};
   const mcp_env = {};
-  document.querySelectorAll("[data-runtime-model]").forEach((input) => {
-    models[input.dataset.runtimeModel] = input.value.trim();
-  });
   document.querySelectorAll("[data-runtime-limit]").forEach((input) => {
     limits[input.dataset.runtimeLimit] = input.value;
   });
@@ -1196,26 +1557,12 @@ async function saveRuntimeSettings() {
   });
   const data = await api("/settings", {
     method: "PUT",
-    body: JSON.stringify({ models, limits, mcp_env }),
+    body: JSON.stringify({ limits, mcp_env }),
   });
   state.runtimeSettings = data;
   $("runtimeSettingsStatus").textContent = "Đã lưu cục bộ; cấu hình mới áp dụng cho task tiếp theo.";
   toast("Đã lưu runtime settings.");
   await loadRuntimeSettings();
-}
-
-async function testLlmConnection() {
-  const button = $("btnTestLlm");
-  button.disabled = true;
-  $("runtimeSettingsStatus").textContent = "Đang kiểm tra LLM...";
-  try {
-    const result = await api("/settings/test-llm", { method: "POST" });
-    const message = result.ok ? `LLM OK · ${result.latency_ms}ms` : result.reason;
-    $("runtimeSettingsStatus").textContent = message;
-    toast(message, !result.ok);
-  } finally {
-    button.disabled = false;
-  }
 }
 
 async function loadPromptTemplates() {
@@ -1300,6 +1647,16 @@ function bindEvents() {
       renderTaskList();
     });
   });
+  $("taskSearch").addEventListener("input", (event) => {
+    state.taskSearch = event.target.value;
+    renderTaskList();
+  });
+  $("btnClearTaskSearch").addEventListener("click", () => {
+    state.taskSearch = "";
+    $("taskSearch").value = "";
+    renderTaskList();
+    $("taskSearch").focus();
+  });
   document.querySelectorAll("[data-settings-panel]").forEach((button) => {
     button.addEventListener("click", () => {
       const selectedPanel = button.dataset.settingsPanel;
@@ -1361,6 +1718,8 @@ function bindEvents() {
   $("projectSelect").addEventListener("change", async (e) => {
     state.activeProjectCode = e.target.value;
     state.selectedTaskId = null;
+    state.taskSearch = "";
+    $("taskSearch").value = "";
     localStorage.setItem("aiteam_active_project", state.activeProjectCode);
     syncModeUI();
     await Promise.all([loadTasks(), loadEpics(), loadWorkspaceFiles(), loadLogs(), loadCapabilities()]);
@@ -1411,6 +1770,16 @@ function bindEvents() {
     if (!state.selectedTaskId) return;
     await api(`/tasks/${state.selectedTaskId}/resume?actor_id=web-owner`, { method: "POST" });
     await loadTaskDetails(state.selectedTaskId);
+  });
+  $("btnRetryTask").addEventListener("click", async () => {
+    if (!state.selectedTaskId) return;
+    try {
+      await api(`/tasks/${state.selectedTaskId}/retry?actor_id=web-owner`, { method: "POST" });
+      toast("Đã xếp task để tiếp tục từ checkpoint gần nhất.");
+      await Promise.all([loadTasks(), loadTaskDetails(state.selectedTaskId)]);
+    } catch (error) {
+      toast(error.message, true);
+    }
   });
   $("btnCancelTask").addEventListener("click", async () => {
     if (!state.selectedTaskId) return;
@@ -1470,11 +1839,11 @@ function bindEvents() {
   $("btnRefreshApprovals").addEventListener("click", loadApprovals);
   $("btnRefreshFiles").addEventListener("click", loadWorkspaceFiles);
   $("btnRefreshAgents").addEventListener("click", loadAgentsAndModels);
+  $("btnSaveAgentModels").addEventListener("click", () => saveTeamModelSettings().catch((err) => toast(err.message, true)));
   $("btnRefreshLogs").addEventListener("click", loadLogs);
   $("btnReloadEnv").addEventListener("click", loadEnvConfig);
   $("btnSaveEnv").addEventListener("click", () => saveEnvConfig().catch((err) => toast(err.message, true)));
   $("btnSaveSettings").addEventListener("click", () => saveRuntimeSettings().catch((err) => toast(err.message, true)));
-  $("btnTestLlm").addEventListener("click", () => testLlmConnection().catch((err) => toast(err.message, true)));
   $("capabilityInstallForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     try {
@@ -1489,6 +1858,9 @@ function bindEvents() {
   });
 
   $("btnTokenModal").addEventListener("click", openTokenModal);
+  $("btnThemeToggle").addEventListener("click", () => {
+    applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light", true);
+  });
   $("closeTokenModal").addEventListener("click", closeTokenModal);
   $("saveTokenBtn").addEventListener("click", async () => {
     state.token = $("tokenInput").value.trim();
@@ -1500,6 +1872,38 @@ function bindEvents() {
 
   $("btnNewProject").addEventListener("click", () => $("projectModal").classList.remove("hidden"));
   $("closeProjectModal").addEventListener("click", () => $("projectModal").classList.add("hidden"));
+  $("btnProjectGitHub").addEventListener("click", () => {
+    const project = state.projects.find((item) => item.code === state.activeProjectCode);
+    if (!project) return;
+    $("gitRepoProjectName").textContent = `${project.name} (${project.code})`;
+    $("gitRepoUrl").value = project.git_repo_url || "";
+    $("gitRepoModal").classList.remove("hidden");
+  });
+  $("closeGitRepoModal").addEventListener("click", () => $("gitRepoModal").classList.add("hidden"));
+  $("gitRepoForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const projectCode = state.activeProjectCode;
+    if (!projectCode) return;
+    const button = $("btnSaveGitRepo");
+    button.disabled = true;
+    try {
+      const gitRepoUrl = $("gitRepoUrl").value.trim();
+      await api(`/projects/${encodeURIComponent(projectCode)}/git-repository`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          git_repo_url: gitRepoUrl || null,
+          actor_id: "web-owner",
+        }),
+      });
+      $("gitRepoModal").classList.add("hidden");
+      await loadProjects();
+      toast(gitRepoUrl ? "Đã lưu liên kết GitHub cho dự án." : "Đã gỡ liên kết GitHub.");
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
   $("newProjectForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const proj = await api("/projects", {
@@ -1528,23 +1932,26 @@ function setTaskFormExpanded(expanded) {
 }
 
 async function bootstrap() {
+  initializeTheme();
   bindEvents();
   try {
     const statusRes = await fetch("/api/v1/setup/status");
     if (statusRes.ok) {
       const st = await statusRes.json();
+      state.authRequired = st.auth_required !== false;
+      $("btnTokenModal").hidden = !state.authRequired;
       if (!state.token && st.using_default_token && st.default_token) {
         state.token = st.default_token;
         localStorage.setItem(STORAGE_KEY, state.token);
       }
       if (!st.env_exists || !st.has_llm_key) {
         $("envSetupBadge").classList.remove("hidden");
-        toast("Chưa có API Key LLM — hãy mở tab 'Cấu Hình .env' để thiết lập.");
+        toast("Chưa có API Key LLM — mở Cấu Hình > API keys & .env để thiết lập.");
       }
     }
   } catch (_) {}
 
-  if (!state.token) {
+  if (state.authRequired && !state.token) {
     openTokenModal();
   } else {
     connectSSE();

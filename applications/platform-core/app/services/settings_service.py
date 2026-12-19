@@ -9,6 +9,11 @@ from app.core.config import get_settings
 from app.models.tables import AppSetting, Capability
 
 SETTING_MODELS = ("BA_MODEL", "DEV_MODEL", "QA_MODEL")
+SETTING_FALLBACK_MODELS = (
+    "BA_FALLBACK_MODEL",
+    "DEV_FALLBACK_MODEL",
+    "QA_FALLBACK_MODEL",
+)
 SETTING_LIMITS = {
     "MAX_TOKENS_PER_TASK": (0, 10_000_000),
     "MAX_CONCURRENT_TASKS": (1, 4),
@@ -57,6 +62,7 @@ class SettingsService:
             }[key])
             for key in SETTING_MODELS
         }
+        fallback_models = {key: stored.get(key) or None for key in SETTING_FALLBACK_MODELS}
         limits = {
             "MAX_TOKENS_PER_TASK": int(stored.get("MAX_TOKENS_PER_TASK", defaults.max_tokens_per_task)),
             "MAX_CONCURRENT_TASKS": int(stored.get("MAX_CONCURRENT_TASKS", defaults.max_concurrent_tasks)),
@@ -80,20 +86,41 @@ class SettingsService:
                     "masked": mask_secret(value) if value else "",
                 }
             mcp_env[capability.slug] = values
-        return {"models": models, "limits": limits, "mcp_env": mcp_env}
+        return {
+            "models": models,
+            "fallback_models": fallback_models,
+            "limits": limits,
+            "mcp_env": mcp_env,
+        }
 
     async def update(self, db: AsyncSession, payload: dict[str, Any]) -> dict:
         values: dict[str, tuple[str, bool]] = {}
         models = payload.get("models", {})
+        fallback_models = payload.get("fallback_models", {})
         limits = payload.get("limits", {})
         mcp_env = payload.get("mcp_env", {})
-        if not isinstance(models, dict) or not isinstance(limits, dict) or not isinstance(mcp_env, dict):
-            raise ValueError("models, limits, and mcp_env must be objects.")
+        if (
+            not isinstance(models, dict)
+            or not isinstance(fallback_models, dict)
+            or not isinstance(limits, dict)
+            or not isinstance(mcp_env, dict)
+        ):
+            raise TypeError("models, fallback_models, limits, and mcp_env must be objects.")
 
         for name, value in models.items():
             if name not in SETTING_MODELS or not isinstance(value, str) or not value.strip():
                 raise ValueError(f"Invalid model setting: {name}.")
             values[name] = (value.strip()[:128], False)
+
+        delete_keys = set()
+        for name, value in fallback_models.items():
+            if name not in SETTING_FALLBACK_MODELS or not isinstance(value, str):
+                raise ValueError(f"Invalid fallback model setting: {name}.")
+            cleaned = value.strip()
+            if cleaned:
+                values[name] = (cleaned[:128], False)
+            else:
+                delete_keys.add(name)
 
         for name, value in limits.items():
             if name not in SETTING_LIMITS:
@@ -137,6 +164,10 @@ class SettingsService:
             else:
                 row.value = value
                 row.is_secret = is_secret
+        for key in delete_keys:
+            row = await db.get(AppSetting, key)
+            if row is not None:
+                await db.delete(row)
         await db.commit()
         self.apply_runtime(values)
         return await self.get(db)
@@ -144,6 +175,10 @@ class SettingsService:
     async def model_for_role(self, db: AsyncSession, role: str) -> str | None:
         row = await db.get(AppSetting, f"{role.upper()}_MODEL")
         return row.value if row else None
+
+    async def fallback_model_for_role(self, db: AsyncSession, role: str) -> str | None:
+        row = await db.get(AppSetting, f"{role.upper()}_FALLBACK_MODEL")
+        return row.value if row and row.value else None
 
     async def value(self, db: AsyncSession, key: str, default: Any) -> Any:
         row = await db.get(AppSetting, key)

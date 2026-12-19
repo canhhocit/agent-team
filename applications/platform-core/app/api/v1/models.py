@@ -1,9 +1,10 @@
+from app.core.config import get_settings
+from app.db.session import get_db
+from app.models.tables import LlmUsageLog, Project
+from app.services.llm_gateway import DIRECT_ALIAS_MAP
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from app.db.session import get_db
-from app.models.tables import LlmUsageLog, Project
 
 router = APIRouter(prefix="/models", tags=["models"])
 
@@ -17,7 +18,29 @@ DEFAULT_MODEL_ALIASES = [
 
 @router.get("")
 async def list_models() -> list[dict]:
-    return DEFAULT_MODEL_ALIASES
+    settings = get_settings()
+    if settings.litellm_url:
+        provider, model_map = "LiteLLM", None
+    elif settings.ninerouter_api_base and settings.ninerouter_api_key:
+        provider, model_map = "NineRouter", DIRECT_ALIAS_MAP["ninerouter"]
+    elif settings.groq_api_key:
+        provider, model_map = "Groq", DIRECT_ALIAS_MAP["groq"]
+    elif settings.gemini_api_key:
+        provider, model_map = "Gemini", DIRECT_ALIAS_MAP["gemini"]
+    elif settings.openai_api_key:
+        provider, model_map = "OpenAI", DIRECT_ALIAS_MAP["openai"]
+    else:
+        provider, model_map = "Chưa cấu hình provider", None
+
+    return [
+        {
+            **item,
+            "provider": provider,
+            "model": model_map.get(item["alias"], item["alias"]) if model_map else item["alias"],
+            "is_configured": provider != "Chưa cấu hình provider",
+        }
+        for item in DEFAULT_MODEL_ALIASES
+    ]
 
 
 @router.get("/usage")
